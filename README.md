@@ -172,6 +172,10 @@ disconnects (it reconnects by itself) or the virtual pad cannot be created.
 (default), Daylight, Kazuya, Heihachi, Bryan, Fahkumram and Reina. The character themes are
 original colour palettes named after who inspired them; no game artwork is used.
 
+The button icons follow your controller: Xbox, PlayStation, Nintendo Switch or leverless. Behind another
+program such as HIDToXInput or DS4Windows, the type of the real controller it hides is used. If a controller
+reports the wrong type, choose the right one in **Options → Button icons**.
+
 ## 8. Troubleshooting
 
 | Problem | Fix |

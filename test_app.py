@@ -117,7 +117,10 @@ def fake_modules():
     controller.name_forindex = lambda i: visible()[i].name
     controller.Controller = FakeController
     pygame, sdl2, vg = types.ModuleType("pygame"), types.ModuleType("pygame._sdl2"), types.ModuleType("vgamepad")
-    pygame.init = lambda: None
+    def init():  # real Windows: a pad that is hidden when the library starts stays silent, even once shown
+        for d in World.devs:
+            d.blind = d.blind or f"{ROOT_360}{d.serial:02d}" in World.hidden
+    pygame.init = init
     pygame.event = types.SimpleNamespace(pump=lambda: None)
     pygame.joystick, pygame._sdl2, sdl2.controller, vg.VX360Gamepad = joystick, sdl2, controller, FakePad
     sys.modules.update({"pygame": pygame, "pygame._sdl2": sdl2, "pygame._sdl2.controller": controller, "vgamepad": vg})
@@ -189,6 +192,7 @@ class Running:
     """An engine on pretend hardware, stopped and cleaned up afterwards."""
     def __init__(self, devs, **cfg):
         World.devs, World.sent, World.fail, World.inverse = list(devs), [], None, False
+        World.gone = []
         self.e = socd.Engine(config(**cfg))
 
     def __enter__(self):
@@ -253,6 +257,20 @@ def test_engine_frees_controller_left_hidden():
     h.hide(["DEV\\1"])
     with Running([], hide=False):
         until(lambda: World.hidden == [], "left-over entry removed at start")
+
+
+def test_restart_after_crash_still_hears_the_pad():
+    with Running([]) as e:
+        World.hidden = []
+        source = virtual_dev("HIDToXInput pad")
+        until(lambda: World.hidden, "hidden")
+        left = socd.JOURNAL_PATH.read_bytes(), list(World.hidden)
+    socd.JOURNAL_PATH.write_bytes(left[0])  # as if it had been killed: still hidden, and on record
+    World.hidden = left[1]
+    with Running([source]) as e:
+        source.down = {13}
+        until(lambda: e.device_views and next(iter(e.device_views.values()))[3][13], "presses are heard")
+    World.hidden = []
 
 
 def test_hide_messages():
@@ -470,6 +488,36 @@ def test_non_latin_layout_and_damaged_settings():
 def test_families():
     assert socd.controller_kind("HORI Fighting Commander") == "xbox"
     assert socd.controller_kind("Hitbox") == "hitbox"
+    assert socd.controller_kind("PS1 Controller") == "playstation"
+    assert socd.controller_kind("Wireless Controller", 0x054C) == "playstation"  # what a DualShock 4 calls itself
+    assert socd.controller_kind("Gamepad", 0x057E) == "switch"
+
+
+def test_icons_follow_the_real_controller():
+    def shown(e):
+        return [v[1] for v in e.device_views.values()]
+    real = Dev("PS1 Controller", PS4)
+    vid, pid = socd.guid_vid_pid(PS4)
+    World.hidden = [f"HID\\VID_{vid:04X}&PID_{pid:04X}\\1"]  # hidden by the program that translates it
+    try:
+        with Running([real], controller="Xbox 360 Controller") as e:
+            source = virtual_dev("Xbox 360 Controller")
+            until(lambda: shown(e) == ["playstation"] and e.kind == "playstation", "icons of the pad behind it")
+            unplug(real)
+            until(lambda: shown(e) == ["xbox"], "real one unplugged")
+            World.devs.append(Dev("Nintendo Switch Pro Controller", PS4))
+            until(lambda: shown(e) == ["switch"], "another type plugged in")
+            e.cfg = {**e.cfg, "icons": "hitbox"}
+            until(lambda: shown(e) == ["hitbox"] and e.kind == "hitbox", "chosen by hand")
+            assert virtual_pads() == 2 and source in World.devs, "the source and one cleaned pad"
+        World.hidden = []
+        with Running([Dev("PS1 Controller", PS4)], controller="Xbox 360 Controller") as e:
+            virtual_dev("Xbox 360 Controller")
+            until(lambda: shown(e), "running")
+            time.sleep(0.3)
+            assert shown(e) == ["xbox"], ("a controller that isn't hidden is somebody else's", shown(e), e.status, World.hidden)
+    finally:
+        World.hidden = []
 
 
 # --- settings window ---
@@ -617,6 +665,9 @@ def test_changes_apply_at_once():
         assert json.loads(socd.CFG_PATH.read_text())["mode"] == "first"
         w.pick("Off", "Normal (30 ms)")
         assert w.e.cfg["corner"] == 30 and not w.e.reload
+        w.pick("Automatic", "Nintendo Switch")
+        w.spin()
+        assert w.e.cfg["icons"] == "switch" and not w.e.reload
         box = next(c for c in w.find("TCombobox") if c.get() == "First input priority")
         box.event_generate("<MouseWheel>", delta=-120)
         w.spin()

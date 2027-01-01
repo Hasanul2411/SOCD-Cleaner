@@ -55,7 +55,7 @@ HITBOX_POS = {4: (0, 0), 5: (1, 0), 6: (2, 0), 7: (4, 0), 8: (5, 0), 15: (6, 0),
               0: (4, 2), 1: (5, 2), 22: (6, 2), 21: (7, 2),
               11: (3, 3), 16: (5, 3), 17: (6, 3), 18: (7, 3), 19: (8, 3)}
 
-DEFAULTS = {"controller": "", "mode": "last", "output": "pad", "pad_target": "dpad", "enabled": True, "corner": 0, "theme": "Midnight", "hide": True,
+DEFAULTS = {"controller": "", "mode": "last", "output": "pad", "pad_target": "dpad", "enabled": True, "corner": 0, "theme": "Midnight", "icons": "auto", "hide": True,
             "bind": {"up": 11, "down": 12, "left": 13, "right": 14},
             "keys": {"up": "w", "down": "s", "left": "a", "right": "d"},
             "pairs": []}  # each: {"a": button, "b": button, "mode": PAIR_MODES key, "key_a": "", "key_b": ""}
@@ -186,7 +186,7 @@ def check_cfg(cfg):
         ok = (cfg["mode"] in MODES and cfg["output"] in OUTPUTS and cfg["pad_target"] in TARGETS
               and isinstance(cfg["controller"], str) and isinstance(cfg["enabled"], bool)
               and isinstance(cfg["hide"], bool) and type(cfg["corner"]) is int and cfg["corner"] in CORNERS
-              and cfg["theme"] in THEMES and all(button(cfg["bind"][d]) for d in DIRS)
+              and cfg["theme"] in THEMES and cfg["icons"] in ICONS and all(button(cfg["bind"][d]) for d in DIRS)
               and isinstance(pairs, list) and len(pairs) <= MAX_PAIRS
               and all(button(p["a"]) and button(p["b"]) and p["mode"] in PAIR_MODES
                       and isinstance(p["key_a"], str) and isinstance(p["key_b"], str) for p in pairs))
@@ -512,6 +512,10 @@ class Hider:
                 pass
             self._journal()
 
+    def hidden_by_others(self):
+        ours = {a.lower() for a in self.added}
+        return [d for d in from_multi_sz(self._io(self.GET_DEVS, out=-1)) if d.lower() not in ours]
+
     def unhide(self):
         """Undo everything hide() changed, in this run or one that crashed (never raises).
         Whatever HidHide refuses stays recorded and is tried again next time."""
@@ -563,6 +567,10 @@ class Engine(threading.Thread):
         self.join(4)
 
     def run(self):
+        hider = Hider()
+        # Give back a controller that a crashed run left hidden. This must come before the controller library
+        # starts: Windows never passes on input from a pad that is hidden at that moment, even once it is shown.
+        hider.unhide()
         try:
             os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"  # we never have focus
             if DB_PATH.exists():  # optional community mappings for obscure DInput devices
@@ -575,8 +583,6 @@ class Engine(threading.Thread):
             self.status = f"Controller support failed to start: {e}"
             return
 
-        hider = Hider()
-        hider.unhide()  # give back a controller that a crashed run left hidden
         if self.cfg["hide"]:
             try:  # before the first scan: if a controller is already hidden we must be allowed to see it
                 hider.allow_self()
@@ -592,6 +598,7 @@ class Engine(threading.Thread):
         trouble = ""   # why a wanted controller could not be opened
         next_check = 0
         dead = set()   # instance ids of pads that are gone but may still be listed
+        kinds_for = None    # the controllers that were present when the icons were last chosen
         blind_since = None  # since when Windows has another program's virtual pad that we are not shown
 
         def release():
@@ -672,6 +679,24 @@ class Engine(threading.Thread):
                 except OSError as e:
                     slot.note, slot.retry = hide_problem(e), True
             return slot
+
+        def find_kinds(present):
+            """Set each controller's family, for its icons. Another program's virtual pad always claims to be an
+            Xbox 360 pad; the real controller is then the one that program keeps hidden from games."""
+            for jid, slot in slots.items():
+                vid, pid = guid_vid_pid(present[jid][2])
+                slot.kind = controller_kind(slot.name, vid)
+                ours = {own_root(x.pad) for x in slots.values() if x.pad}
+                if (vid, pid) != (0x045E, 0x028E) or not any(map(virtual_root, device_instances(vid, pid, ours))):
+                    continue
+                hidden, behind = hider.hidden_by_others(), set()
+                for j, (_, name, guid) in present.items():
+                    v, p = guid_vid_pid(guid)
+                    if v and j not in slots and j not in virtual and j not in foreign and j not in dead \
+                            and any(is_device(h, v, p) for h in hidden):
+                        behind.add(controller_kind(name, v))
+                if len(behind) == 1:
+                    slot.kind = behind.pop()
 
         def describe():
             self.problem = any(x.retry for x in slots.values())
@@ -772,7 +797,16 @@ class Engine(threading.Thread):
                         self.names = sorted(x[1] for j, x in present.items() if j not in virtual and j not in dead)
                         if slots and changed:
                             describe()
-                            self.kind = controller_kind(next(iter(slots.values())).name)
+                        if slots and (changed or kinds_for != set(present)):
+                            try:
+                                find_kinds(present)
+                                kinds_for = set(present)
+                            except OSError:  # HidHide is missing or busy: tried again next scan
+                                kinds_for = None
+                    if cfg["icons"] != "auto":
+                        self.kind = cfg["icons"]
+                    elif slots:
+                        self.kind = next(iter(slots.values())).kind
 
                     if not slots:
                         if trouble:
@@ -786,7 +820,7 @@ class Engine(threading.Thread):
                     want_keys, views = set(), {}
                     for jid, slot in slots.items():
                         x, y, duo = slot.read(cfg, self)
-                        views[jid] = (slot.name, slot.kind) + live_state(cfg, slot.btn, x, y, duo)
+                        views[jid] = (slot.name, slot.kind if cfg["icons"] == "auto" else cfg["icons"]) + live_state(cfg, slot.btn, x, y, duo)
                         if cfg["output"] == "keyboard":
                             # every controller drives the same keys: a key is down while any of them asks for it
                             want_keys.update(cfg["keys"][d] for d, act in zip(DIRS, (y < 0, y > 0, x < 0, x > 0)) if act)
@@ -1019,17 +1053,19 @@ LAYOUTS = {
 }
 
 
-def controller_kind(name):
-    """Guess the controller family from the name SDL reports.
-    shortcut: name matching only - a PlayStation pad behind Steam Input / DS4Windows shows up as Xbox; add a manual override if that bites."""
+ICONS = {"auto": "Automatic", **{k: v[0] for k, v in LAYOUTS.items()}}
+
+
+def controller_kind(name, vid=0):
+    """Guess the controller family from the name SDL reports and the maker's USB id."""
     n = (name or "").lower()
-    if any(k in n for k in ("ps3", "ps4", "ps5", "dualshock", "dualsense", "playstation", "sony")):
+    if any(k in n for k in ("ps1", "ps2", "ps3", "ps4", "ps5", "dualshock", "dualsense", "playstation", "sony")):
         return "playstation"
     if any(k in n for k in ("nintendo", "switch", "joy-con", "joycon", "pro controller")):
         return "switch"
     if any(k in n for k in ("hori fighting stick", "hitbox", "leverless", "mixbox")):
         return "hitbox"
-    return "xbox"
+    return {0x054C: "playstation", 0x057E: "switch"}.get(vid, "xbox")
 
 
 # Symbols for the buttons that have one; the others show their short label.
@@ -1631,6 +1667,7 @@ def settings_window(eng, icon, ui_q, show, pos):
     look = card(options, 1, "Appearance")
     theme_var, theme_box, _ = combo(look, 0, "Theme", {t: t for t in THEMES}, cfg["theme"])
     theme_box.configure(height=12)
+    icons_var, _, _ = combo(look, 1, "Button icons", ICONS, cfg["icons"])
 
     # --- footer: messages, then the engine's status ---
 
@@ -1702,7 +1739,8 @@ def settings_window(eng, icon, ui_q, show, pos):
             return text
 
         keyboard = key_of(OUTPUTS, out_var.get()) == "keyboard"
-        new = {"theme": theme_var.get(), "controller": {ANY: "", EVERY: ALL}.get(ctl_var.get(), ctl_var.get()),
+        new = {"theme": theme_var.get(), "icons": key_of(ICONS, icons_var.get()),
+               "controller": {ANY: "", EVERY: ALL}.get(ctl_var.get(), ctl_var.get()),
                "mode": key_of(MODES, mode_var.get()), "output": key_of(OUTPUTS, out_var.get()),
                "pad_target": key_of(TARGETS, tgt_var.get()), "enabled": on_var.get(),
                "corner": key_of(CORNERS, corner_var.get()), "hide": hide_var.get(),
