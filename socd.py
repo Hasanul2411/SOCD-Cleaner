@@ -41,6 +41,22 @@ NSDL, LT, RT = 21, 21, 22
 XBITS = [0x1000, 0x2000, 0x4000, 0x8000, 0x0020, 0x0400, 0x0010, 0x0040, 0x0080,
          0x0100, 0x0200, 0x0001, 0x0002, 0x0004, 0x0008]
 
+# Hitbox layout: physical (col, row) grid positions for each SDL button index on a leverless board.
+# Row 0 = top modifier row, row 1 = face buttons, row 3 = movement row.
+# SDL button indices: 0=A,1=B,2=X,3=Y,4=Back,5=Guide,6=Start,
+#   9=LB,10=RB,11=DU,12=DD,13=DL,14=DR,21=LT(axis),22=RT(axis)
+HITBOX_POS = {
+    # top row: LT RT  gap  LB RB  gap  Back Start Guide
+    21: (0, 0), 22: (1, 0),
+    9:  (3, 0), 10: (4, 0),
+    4:  (6, 0), 6:  (7, 0), 5: (8, 0),
+    # face button row (Tekken 1234: Y=1, X=2, B=3/RK, A=4/LK on a leverless)
+    3:  (3, 1), 2: (4, 1), 1: (5, 1), 0: (6, 1),
+    # movement row: Left Down Right  Up
+    13: (0, 3), 12: (1, 3), 14: (2, 3),
+    11: (3, 3),
+}
+
 DEFAULTS = {"controller": "", "mode": "last", "output": "pad", "pad_target": "dpad", "enabled": True, "theme": "Midnight", "hide": True,
             "bind": {"up": 11, "down": 12, "left": 13, "right": 14},
             "keys": {"up": "w", "down": "s", "left": "a", "right": "d"},
@@ -397,6 +413,9 @@ class Engine(threading.Thread):
         self.pressed = None  # last button pressed, for binding capture
         self.view = ((), 0, 0)  # (raw held directions, cleaned x, cleaned y) for the live viewer
         self.kind = "xbox"   # controller family of the open controller: picks button names and icons
+        # Full per-device view for the live input display:
+        # dict of slot_name -> (raw_btn list, cleaned_btn list, pair_values list, cleaned_x, cleaned_y, kind)
+        self.device_views = {}
 
     def run(self):
         try:
@@ -483,6 +502,7 @@ class Engine(threading.Thread):
                         virtual.clear()
                         pending.clear()
                         self.view = ((), 0, 0)
+                        self.device_views = {}
                         self.status = "Starting"
                         time.sleep(0.3)  # let Windows remove the virtual pads before we look again
                         next_scan = 0
@@ -497,7 +517,9 @@ class Engine(threading.Thread):
                                 present[joy.get_instance_id()] = (i, controller.name_forindex(i) or f"Controller {i}", joy.get_guid())
                         changed = False
                         for jid in [j for j, x in slots.items() if j not in present or not x.ctl.attached()]:
-                            slots.pop(jid).stop_rumble()
+                            gone = slots.pop(jid)
+                            gone.stop_rumble()
+                            self.device_views.pop(gone.name, None)
                             changed = True
                             if not slots:
                                 self.status = f"Controller disconnected - waiting for {cfg['controller'].strip('*') or 'a controller'}"
@@ -536,6 +558,27 @@ class Engine(threading.Thread):
                         x, y, duo = slot.read(cfg, self)
                         if n == 0:
                             self.view = (slot.raw, x, y)
+                        # Compute cleaned button list for the live display:
+                        # directional bind buttons are suppressed; pair buttons follow duo results.
+                        on = cfg["enabled"]
+                        bound_dirs = set(cfg["bind"].values()) if on else set()
+                        bound_pairs, emit_pairs = set(), set()
+                        if on:
+                            for c, v in zip(cfg["pairs"], duo):
+                                bound_pairs |= {c["a"], c["b"]}
+                                if v:
+                                    emit_pairs.add(c["a"] if v < 0 else c["b"])
+                        cleaned_btn = []
+                        for b, raw in enumerate(slot.btn):
+                            if b in bound_dirs:
+                                # directional: show cleaned direction result instead
+                                cleaned_btn.append(False)  # placeholder; directions shown via x,y
+                            elif b in bound_pairs:
+                                cleaned_btn.append(b in emit_pairs)
+                            else:
+                                cleaned_btn.append(bool(raw))
+                        slot_kind = controller_kind(slot.name)
+                        self.device_views[slot.name] = (list(slot.btn), cleaned_btn, duo, x, y, slot_kind)
                         if cfg["output"] == "keyboard":
                             # every controller drives the same keys: a key is down while any of them asks for it
                             want_keys.update({d: cfg["keys"][d] for d, act in zip(DIRS, (y < 0, y > 0, x < 0, x > 0)) if act})
@@ -716,6 +759,11 @@ LAYOUTS = {
                + _DPAD + ["Capture"] + _PADDLES + ["ZL", "ZR"],
                [("A", BADGE_FG), ("B", BADGE_FG), ("X", BADGE_FG), ("Y", BADGE_FG)],
                ["-", "H", "+", "LS", "RS", "L", "R", "C", "P1", "P2", "P3", "P4", "TP", "ZL", "ZR"]),
+    # Leverless / hitbox layout (Hori Fighting Stick Alpha and similar)
+    # SDL button ordering matches the standard GameController mapping.
+    "hitbox": ("Leverless", BUTTONS,
+               [("1", "#ff9800"), ("2", "#ff9800"), ("3", "#ff9800"), ("4", "#ff9800")],
+               ["BK", "G", "ST", "L3", "R3", "LB", "RB", "M", "P1", "P2", "P3", "P4", "TP", "LT", "RT"]),
 }
 
 
@@ -727,6 +775,8 @@ def controller_kind(name):
         return "playstation"
     if any(k in n for k in ("nintendo", "switch", "joy-con", "joycon", "pro controller")):
         return "switch"
+    if any(k in n for k in ("hori fighting stick", "hitbox", "leverless", "fighting commander", "mixbox")):
+        return "hitbox"
     return "xbox"
 
 
@@ -931,6 +981,17 @@ def settings_window(eng, icon, ui_q, show, pos):
         box.grid(row=row, column=1, sticky="ew")
         return var, box
 
+    # header: name + at-a-glance state (dot and word, not colour alone)
+    head = ttk.Frame(frm)
+    head.grid(row=0, column=0, columnspan=2, sticky="ew")
+    head.columnconfigure(0, weight=1)
+    ttk.Label(head, text="SOCD CLEANER", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+    dot = tk.Canvas(head, width=12, height=12, bg=BG, highlightthickness=0)
+    dot.grid(row=0, column=1, padx=(0, GAP // 2))
+    dot_item = dot.create_oval(1, 1, 11, 11, fill=MUTED, outline="")
+    state = ttk.Label(head, text="STARTING", font=FONT_BOLD)
+    state.grid(row=0, column=2)
+
     class InputPad:
         """3x3 fighting-game notation grid: eight arrows around a neutral dot. Lit cells are
         filled, unlit ones are outlines, so state never depends on colour alone."""
@@ -955,30 +1016,304 @@ def settings_window(eng, icon, ui_q, show, pos):
                     on = k in cells
                     self.c.itemconfigure(item, fill=self.colour if on else OFF, outline=self.colour if on else BORDER)
 
-    # header: name + at-a-glance state (dot and word, not colour alone)
-    head = ttk.Frame(frm)
-    head.grid(row=0, column=0, columnspan=2, sticky="ew")
-    head.columnconfigure(0, weight=1)
-    ttk.Label(head, text="SOCD CLEANER", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-    dot = tk.Canvas(head, width=12, height=12, bg=BG, highlightthickness=0)
-    dot.grid(row=0, column=1, padx=(0, GAP // 2))
-    dot_item = dot.create_oval(1, 1, 11, 11, fill=MUTED, outline="")
-    state = ttk.Label(head, text="STARTING", font=FONT_BOLD)
-    state.grid(row=0, column=2)
+    # ---------------------------------------------------------------------------
+    # FullInputDisplay: per-controller live button viewer
 
-    # live input: what you hold -> what the game gets
-    live = card(0, 1, "Live input")
-    live.columnconfigure((0, 1, 2), weight=1)
-    raw_pad, out_pad = InputPad(live, AMBER, 34), InputPad(live, ACCENT, 34)
-    raw_pad.c.grid(row=0, column=0)
-    arrow = tk.Canvas(live, width=40, height=24, bg=BG, highlightthickness=0)
-    arrow.create_polygon(arrow_points(20, 12, 1, 0, 36), fill=MUTED, outline="")
-    arrow.grid(row=0, column=1)
-    out_pad.c.grid(row=0, column=2)
-    ttk.Label(live, text="Pressed", style="Muted.TLabel").grid(row=1, column=0, pady=(GAP // 2, 0))
-    ttk.Label(live, text="Sent to game", style="Muted.TLabel").grid(row=1, column=2, pady=(GAP // 2, 0))
-    viewer = ttk.Label(live, text="", style="Muted.TLabel")  # text twin of the two grids
-    viewer.grid(row=2, column=0, columnspan=3, pady=(GAP // 2, 0))
+    class FullInputDisplay:
+        """Renders all controller buttons with raw (pressed) and cleaned (sent-to-game) states.
+        Uses a hitbox board layout for leverless controllers, a compact grid for others."""
+
+        def __init__(self, parent, kind):
+            self.kind = kind
+            self.parent = parent
+            self.frame = ttk.Frame(parent)
+            self._last = None
+            self._items_raw = {}   # btn_index -> canvas oval item id (raw layer)
+            self._items_cln = {}   # btn_index -> canvas oval item id (cleaned layer)
+            self._labels = {}      # btn_index -> label text
+            self._canvas = None
+            self._build(kind)
+
+        def _build(self, kind):
+            """Create the canvas and button shapes for the given controller kind."""
+            for w in self.frame.winfo_children():
+                w.destroy()
+            self._items_raw.clear()
+            self._items_cln.clear()
+            self._labels.clear()
+            self._last = None
+
+            is_hitbox = (kind == "hitbox")
+            _, btn_names, face_glyphs, short_labels = LAYOUTS[kind]
+
+            if is_hitbox:
+                self._build_hitbox(btn_names, face_glyphs, short_labels)
+            else:
+                self._build_grid(btn_names, face_glyphs, short_labels)
+
+        def _btn_label(self, b, btn_names, short_labels):
+            """Short display label for button index b."""
+            if b < len(btn_names):
+                name = btn_names[b]
+                if b < 4:
+                    return name[0] if isinstance(name, str) else str(name)
+                if 11 <= b <= 14:
+                    return ["U", "D", "L", "R"][b - 11]
+                # short label for non-face/non-dpad
+                idx = (b - 4) if b < 11 else (b - 8)
+                if 0 <= idx < len(short_labels):
+                    return short_labels[idx]
+            return str(b)
+
+        def _build_hitbox(self, btn_names, face_glyphs, short_labels):
+            """Hitbox-style board: circles in physical leverless positions."""
+            cell = 44   # px per grid cell
+            pad = 6     # padding around button circle
+            r = (cell - pad * 2) // 2  # circle radius
+            cols = 9
+            rows = 4
+            w = cols * cell
+            h = rows * cell
+            cvs = tk.Canvas(self.frame, width=w, height=h, bg=BG, highlightthickness=0)
+            cvs.grid(row=0, column=0, columnspan=2)
+            self._canvas = cvs
+
+            # Section labels
+            cvs.create_text(2, 2, anchor="nw", text="RAW", fill=MUTED, font=FONT_SMALL)
+
+            for b, (col, row) in HITBOX_POS.items():
+                cx = col * cell + cell // 2
+                cy = row * cell + cell // 2
+                lbl = self._btn_label(b, btn_names, short_labels)
+                # Direction buttons are larger
+                if 11 <= b <= 14:
+                    br = r + 4
+                else:
+                    br = r
+                raw_item = cvs.create_oval(cx - br, cy - br, cx + br, cy + br,
+                                           fill=OFF, outline=BORDER, width=2)
+                # cleaned = inner smaller ring drawn on top
+                cln_item = cvs.create_oval(cx - br + 4, cy - br + 4, cx + br - 4, cy + br - 4,
+                                           fill="", outline="", width=0)
+                lbl_item = cvs.create_text(cx, cy, text=lbl, fill=DIM, font=FONT_SMALL)
+                self._items_raw[b] = (raw_item, lbl_item, cx, cy, br)
+                self._items_cln[b] = cln_item
+
+            # Legend row at bottom
+            leg = ttk.Frame(self.frame)
+            leg.grid(row=1, column=0, sticky="w", pady=(GAP // 2, 0))
+            dot_r = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
+            dot_r.create_oval(1, 1, 13, 13, fill=AMBER, outline="")
+            dot_r.grid(row=0, column=0, padx=(0, 4))
+            ttk.Label(leg, text="Pressed (raw)", style="Muted.TLabel").grid(row=0, column=1, padx=(0, GAP * 2))
+            dot_c = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
+            dot_c.create_oval(1, 1, 13, 13, fill=ACCENT, outline="")
+            dot_c.grid(row=0, column=2, padx=(0, 4))
+            ttk.Label(leg, text="Sent to game (cleaned)", style="Muted.TLabel").grid(row=0, column=3)
+
+        def _build_grid(self, btn_names, face_glyphs, short_labels):
+            """Compact 2-row grid: directions on left, all other buttons in a grid."""
+            cell = 36
+            pad = 4
+            r = (cell - pad * 2) // 2
+            # Direction compass on the left
+            dirs_frame = ttk.Frame(self.frame)
+            dirs_frame.grid(row=0, column=0, padx=(0, GAP * 2))
+            ttk.Label(dirs_frame, text="DIRS", style="Muted.TLabel").grid(row=0, column=0, columnspan=3)
+
+            VEC = {11: (0, -1), 12: (0, 1), 13: (-1, 0), 14: (1, 0)}
+            dir_cvs = tk.Canvas(dirs_frame, width=cell * 3, height=cell * 3, bg=BG, highlightthickness=0)
+            dir_cvs.grid(row=1, column=0)
+            self._canvas = dir_cvs
+
+            dir_labels = {11: "U", 12: "D", 13: "L", 14: "R"}
+            for b, (dx, dy) in VEC.items():
+                cx = (dx + 1.5) * cell
+                cy = (dy + 1.5) * cell
+                raw_item = dir_cvs.create_polygon(
+                    arrow_points(cx, cy, dx, dy, cell * 0.8), fill=OFF, outline=BORDER)
+                cln_item = dir_cvs.create_polygon(
+                    arrow_points(cx, cy, dx, dy, cell * 0.4), fill="", outline="")
+                self._items_raw[b] = (raw_item, None, cx, cy, cell * 0.8)
+                self._items_cln[b] = cln_item
+            # neutral dot
+            dir_cvs.create_oval(cell * 1.5 - 5, cell * 1.5 - 5,
+                                 cell * 1.5 + 5, cell * 1.5 + 5, fill=OFF, outline=BORDER)
+
+            # All other buttons in a grid
+            others_frame = ttk.Frame(self.frame)
+            others_frame.grid(row=0, column=1)
+            ttk.Label(others_frame, text="BUTTONS", style="Muted.TLabel").grid(
+                row=0, column=0, columnspan=4, sticky="w")
+            other_btns = [b for b in range(len(BUTTONS)) if b not in VEC]
+            cols = 5
+            btn_cvs = tk.Canvas(others_frame, width=cols * cell, height=math.ceil(len(other_btns) / cols) * cell,
+                                bg=BG, highlightthickness=0)
+            btn_cvs.grid(row=1, column=0)
+            for gi, b in enumerate(other_btns):
+                col = gi % cols
+                row = gi // cols
+                cx = col * cell + cell // 2
+                cy = row * cell + cell // 2
+                lbl = self._btn_label(b, btn_names, short_labels)
+                raw_item = btn_cvs.create_oval(cx - r, cy - r, cx + r, cy + r,
+                                               fill=OFF, outline=BORDER, width=2)
+                cln_item = btn_cvs.create_oval(cx - r + 3, cy - r + 3, cx + r - 3, cy + r - 3,
+                                               fill="", outline="", width=0)
+                lbl_item = btn_cvs.create_text(cx, cy, text=lbl, fill=DIM, font=FONT_SMALL)
+                self._items_raw[b] = (raw_item, lbl_item, cx, cy, r)
+                self._items_cln[b] = cln_item
+
+            # Legend
+            leg = ttk.Frame(self.frame)
+            leg.grid(row=1, column=0, columnspan=2, sticky="w", pady=(GAP // 2, 0))
+            dot_r = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
+            dot_r.create_oval(1, 1, 13, 13, fill=AMBER, outline="")
+            dot_r.grid(row=0, column=0, padx=(0, 4))
+            ttk.Label(leg, text="Pressed (raw)", style="Muted.TLabel").grid(row=0, column=1, padx=(0, GAP * 2))
+            dot_c = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
+            dot_c.create_oval(1, 1, 13, 13, fill=ACCENT, outline="")
+            dot_c.grid(row=0, column=2, padx=(0, 4))
+            ttk.Label(leg, text="Sent to game (cleaned)", style="Muted.TLabel").grid(row=0, column=3)
+
+        def update(self, raw_btn, cleaned_btn, cfg, x, y):
+            """Refresh all button visual states. Called every poll tick."""
+            bound_dirs = set(cfg["bind"].values()) if cfg["enabled"] else set()
+            bound_pairs = {c["a"] for c in cfg["pairs"]} | {c["b"] for c in cfg["pairs"]} if cfg["enabled"] else set()
+
+            state = []
+            for b in range(len(raw_btn)):
+                raw = bool(raw_btn[b]) if b < len(raw_btn) else False
+                cln = bool(cleaned_btn[b]) if b < len(cleaned_btn) else False
+                # For direction buttons, translate x,y cleaned output
+                bind = cfg["bind"]
+                if cfg["enabled"]:
+                    if b == bind["up"]:    cln = y < 0
+                    elif b == bind["down"]:  cln = y > 0
+                    elif b == bind["left"]:  cln = x < 0
+                    elif b == bind["right"]: cln = x > 0
+                state.append((raw, cln))
+
+            if state == self._last:
+                return
+            self._last = state
+
+            is_hitbox = (self.kind == "hitbox")
+            cvs = self._canvas
+            VEC = {11: (0, -1), 12: (0, 1), 13: (-1, 0), 14: (1, 0)}
+
+            for b, (raw, cln) in enumerate(state):
+                if b not in self._items_raw:
+                    continue
+                raw_tuple = self._items_raw[b]
+                raw_item = raw_tuple[0]
+                lbl_item = raw_tuple[1]
+                cln_item = self._items_cln.get(b)
+
+                # Colour logic:
+                # raw=on, cln=on  -> ACCENT fill (button active and passes through)
+                # raw=on, cln=off -> AMBER fill + "blocked" inner fill BORDER (pressed but cleaned away)
+                # raw=off, cln=on -> ACCENT fill (should be rare — pair emit)
+                # raw=off,cln=off -> OFF
+                if is_hitbox or b not in VEC:
+                    if raw and cln:
+                        fill, outline = ACCENT, ACCENT
+                        inner_fill, inner_outline = "", ""
+                        lbl_color = ON_ACCENT if cln else DIM
+                    elif raw and not cln:
+                        fill, outline = AMBER, AMBER
+                        inner_fill, inner_outline = BORDER, BORDER
+                        lbl_color = FG
+                    elif not raw and cln:
+                        fill, outline = ACCENT, ACCENT
+                        inner_fill, inner_outline = "", ""
+                        lbl_color = ON_ACCENT
+                    else:
+                        fill, outline = OFF, BORDER
+                        inner_fill, inner_outline = "", ""
+                        lbl_color = DIM
+                    cvs.itemconfigure(raw_item, fill=fill, outline=outline)
+                    if cln_item:
+                        cvs.itemconfigure(cln_item, fill=inner_fill, outline=inner_outline)
+                    if lbl_item:
+                        cvs.itemconfigure(lbl_item, fill=lbl_color)
+                else:
+                    # Direction arrows for non-hitbox layout
+                    if raw and cln:
+                        cvs.itemconfigure(raw_item, fill=ACCENT, outline=ACCENT)
+                        if cln_item: cvs.itemconfigure(cln_item, fill="", outline="")
+                    elif raw and not cln:
+                        cvs.itemconfigure(raw_item, fill=AMBER, outline=AMBER)
+                        if cln_item: cvs.itemconfigure(cln_item, fill=BORDER, outline=BORDER)
+                    elif not raw and cln:
+                        cvs.itemconfigure(raw_item, fill=ACCENT, outline=ACCENT)
+                        if cln_item: cvs.itemconfigure(cln_item, fill="", outline="")
+                    else:
+                        cvs.itemconfigure(raw_item, fill=OFF, outline=BORDER)
+                        if cln_item: cvs.itemconfigure(cln_item, fill="", outline="")
+
+    # Per-device live input section (replaces old single live input card)
+    # dict: device_name -> {'frame': ttk.Labelframe, 'display': FullInputDisplay, 'kind': str}
+    live_devices = {}
+    live_outer = ttk.Frame(tab1)
+    live_outer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(GAP, 0))
+    live_outer.columnconfigure(0, weight=1)
+    # Device sub-notebook (shown when >1 device, hidden when 0 or 1)
+    live_nb = ttk.Notebook(live_outer)
+    live_single = ttk.Labelframe(live_outer, text="LIVE INPUT")
+    live_single_display = [None]  # holds the FullInputDisplay when in single-device mode
+
+    def _get_or_create_device_tab(name, kind):
+        """Return the FullInputDisplay for this device, creating its tab/card if needed."""
+        if name in live_devices:
+            d = live_devices[name]
+            if d['kind'] != kind:  # controller family changed (rare): rebuild
+                d['display']._build(kind)
+                d['kind'] = kind
+            return d['display']
+        # Create new entry
+        frame = ttk.Frame(live_nb, padding=(GAP, GAP // 2, GAP, GAP))
+        display = FullInputDisplay(frame, kind)
+        display.frame.pack(fill="both", expand=True)
+        live_nb.add(frame, text=name)
+        live_devices[name] = {'frame': frame, 'display': display, 'kind': kind}
+        return display
+
+    def _sync_live_tabs(views):
+        """Add/remove device tabs to match currently connected devices."""
+        # Remove tabs for devices no longer connected
+        for gone in [n for n in list(live_devices) if n not in views]:
+            rec = live_devices.pop(gone)
+            try:
+                idx = live_nb.index(rec['frame'])
+                live_nb.forget(idx)
+            except Exception:
+                pass
+        # Add/update tabs for all present devices
+        for name, (raw_btn, cleaned_btn, duo, x, y, kind) in views.items():
+            disp = _get_or_create_device_tab(name, kind)
+            disp.update(raw_btn, cleaned_btn, cfg, x, y)
+        # Switch between flat (1 device) and notebook (multiple devices) layout
+        count = len(views)
+        if count == 0:
+            live_nb.grid_remove()
+            live_single.grid_remove()
+        elif count == 1:
+            live_nb.grid_remove()
+            # Show in flat labelframe
+            name, (raw_btn, cleaned_btn, duo, x, y, kind) = next(iter(views.items()))
+            if live_single_display[0] is None or live_single_display[0].kind != kind:
+                for w in live_single.winfo_children():
+                    w.destroy()
+                disp = FullInputDisplay(live_single, kind)
+                disp.frame.pack(fill="both", padx=GAP, pady=(0, GAP // 2))
+                live_single_display[0] = disp
+                live_single.configure(text=f"LIVE INPUT — {name}")
+            live_single_display[0].update(raw_btn, cleaned_btn, cfg, x, y)
+            live_single.grid(row=0, column=0, sticky="ew")
+        else:
+            live_single.grid_remove()
+            live_nb.grid(row=0, column=0, sticky="ew")
 
     clean_card = card(0, 2, "Cleaning")
     mode_var, _ = combo(clean_card, 0, "SOCD mode", MODES, cfg["mode"])
@@ -1268,12 +1603,8 @@ def settings_window(eng, icon, ui_q, show, pos):
                     label_bind(o)
 
         raw, x, y = eng.view
-        raw_pad.show(frozenset(VEC[r] for r in raw) or frozenset({(0, 0)}))
-        out_pad.show(frozenset({(x, y)}))
-        out = (ARROW["up"] if y < 0 else ARROW["down"] if y > 0 else "") + \
-              (ARROW["left"] if x < 0 else ARROW["right"] if x > 0 else "")
-        viewer.configure(text=f"{' '.join(ARROW[r] for r in raw) or 'neutral'}  →  {out or 'neutral'}"
-                              f"   ·   {MODES[eng.cfg['mode']] if eng.cfg['enabled'] else 'cleaning off'}")
+        # Feed all device views into the live display panels
+        _sync_live_tabs(dict(eng.device_views))
 
         s = eng.status
         word, colour = (("CLEANING OFF", AMBER) if s.startswith("Running") and not eng.cfg["enabled"]
@@ -1282,7 +1613,12 @@ def settings_window(eng, icon, ui_q, show, pos):
                         else ("PROBLEM", BAD))
         state.configure(text=word)  # the dot carries the colour; the word stays full-contrast
         dot.itemconfigure(dot_item, fill=colour)
-        status.configure(text=s + (f"  \u00b7  {LAYOUTS[kind[0]][0]} button layout" if s.startswith("Running") else ""))
+        # Show layout family from first connected device if available
+        layout_note = ""
+        if s.startswith("Running") and eng.device_views:
+            first_kind = next(iter(eng.device_views.values()))[5]
+            layout_note = f"  \u00b7  {LAYOUTS[first_kind][0]} layout"
+        status.configure(text=s + layout_note)
         if s != shown_status[0]:  # tooltip + toast on connect / disconnect / errors
             first, shown_status[0] = shown_status[0] is None, s
             try:
