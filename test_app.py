@@ -490,7 +490,7 @@ try:
 except ImportError:  # the window only needs *a* picture for these tests
     BLANK = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
     socd._png = lambda img: BLANK
-    socd.button_icon = socd.check_icon = socd.tray_image = lambda *a, **k: None
+    socd.button_icon = socd.check_icon = socd.tray_image = socd.dot_icon = socd.arrow_icon = lambda *a, **k: None
 
 
 def walk(widget):
@@ -554,8 +554,9 @@ def view(name="Pad", kind="xbox", down=(), x=0, y=0, cfg=None):
 def lit(w):
     """Colours of the lit shapes in the live display."""
     live = next(c for c in w.find("TLabelframe") if "LIVE" in str(c.cget("text")))
-    return [c.itemcget(i, "fill") for c in walk(live) if c.winfo_class() == "Canvas" and int(c.cget("width")) > 50
-            for i in c.find_all() if c.type(i) != "text" and c.itemcget(i, "fill") in (socd.ACCENT, socd.AMBER)]
+    colour = {"sent": socd.ACCENT, "cut": socd.AMBER}
+    return [colour[tag] for c in walk(live) if c.winfo_class() == "Canvas"
+            for i in c.find_all() for tag in c.gettags(i) if tag in colour]
 
 
 def test_live_display():

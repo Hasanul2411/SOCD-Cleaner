@@ -1032,66 +1032,175 @@ def controller_kind(name):
     return "xbox"
 
 
-def short_label(kind, b):
-    """One to three characters naming button b, for the live display."""
-    _, _, face, short = LAYOUTS[kind]
-    if b < 4:
-        return {"cross": "\u2715", "circle": "\u25cb", "square": "\u25a1", "triangle": "\u25b3"}.get(face[b][0], face[b][0])
-    if 11 <= b <= 14:
-        return ARROW[DIRS[b - 11]]
-    return short[b - 4 if b < 11 else b - 8]
+# Symbols for the buttons that have one; the others show their short label.
+SYMBOLS = {"xbox": {4: "windows", 5: "home", 6: "menu", 15: "share"},
+           "playstation": {4: "rays", 6: "menu", 15: "mic"},
+           "switch": {4: "minus", 5: "home", 6: "plus", 15: "capture"}}
+SYMBOLS["hitbox"] = SYMBOLS["xbox"]
 
 
-def button_icon(kind, b, size=24):
-    """Original glyph for button b in the given controller family, as a PIL image."""
+def button_icon(kind, b, size=24, state=None, arm=False):
+    """Picture of button b in the given controller family, as a PIL image with a transparent background.
+    state: None = at rest, "sent" = pressed and reaches the game, "cut" = pressed but cleaned away.
+    arm: draw a d-pad direction as one arm of the cross instead of the whole cross."""
     from PIL import Image, ImageDraw, ImageFont
-    k = 4  # draw 4x then shrink, for smooth edges
+    k = 8  # draw large, then shrink, for smooth edges
     n = size * k
-    img = Image.new("RGB", (n, n), FIELD)
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
-
-    def text(label, colour, px):
-        try:
-            font = ImageFont.truetype("segoeuib.ttf", int(px))
-        except OSError:
-            font = ImageFont.load_default()
-        box = d.textbbox((0, 0), label, font=font)
-        d.text(((n - box[0] - box[2]) / 2, (n - box[1] - box[3]) / 2), label, fill=colour, font=font)
-
     _, _, face, short = LAYOUTS[kind]
-    if b < 4:
-        glyph, col = face[b]
-        d.ellipse((k, k, n - k, n - k), fill=BADGE, outline=col, width=int(1.5 * k))
-        lo, hi, wd = n * 0.33, n * 0.67, int(2.2 * k)
-        if glyph == "cross":
-            d.line((lo, lo, hi, hi), fill=col, width=wd)
-            d.line((lo, hi, hi, lo), fill=col, width=wd)
-        elif glyph == "circle":
-            d.ellipse((lo - k, lo - k, hi + k, hi + k), outline=col, width=wd)
-        elif glyph == "square":
-            d.rectangle((lo, lo, hi, hi), outline=col, width=wd)
-        elif glyph == "triangle":
-            pts = [(n / 2, lo - 2 * k), (hi + k, hi), (lo - k, hi)]
-            d.line(pts + pts[:2], fill=col, width=wd, joint="curve")
+    col = face[b][1] if b < 4 else BADGE_FG
+    edge = col if b < 4 else mix(BADGE, BADGE_FG, 0.55)
+    fill, ink, rim = BADGE, col, max(1.4, size / 20)
+    if state == "sent":
+        fill, ink, edge = ACCENT, ON_ACCENT, ACCENT
+    elif state == "cut":
+        edge, rim = AMBER, size / 10
+    rim = round(rim * k)
+    thick = n * 0.075
+
+    def stroke(*pts, width=thick, colour=ink):  # a line with round ends, in parts of the picture's size
+        pts = [(x * n, y * n) for x, y in pts]
+        d.line(pts, fill=colour, width=round(width), joint="curve")
+        for x, y in (pts[0], pts[-1]):
+            d.ellipse((x - width / 2, y - width / 2, x + width / 2, y + width / 2), fill=colour)
+
+    def text(label, px, cy=0.5):
+        try:
+            font = ImageFont.truetype("segoeuib.ttf", round(px * n))
+        except OSError:
+            font = ImageFont.load_default(round(px * n))
+        box = d.textbbox((0, 0), label, font=font)
+        d.text(((n - box[0] - box[2]) / 2, cy * n - (box[1] + box[3]) / 2), label, fill=ink, font=font)
+
+    def shape(x0, y0, x1, y1, radius, corners=None):
+        d.rounded_rectangle((x0 * n, y0 * n, x1 * n - 1, y1 * n - 1), radius * n, fill=fill, outline=edge, width=rim,
+                            corners=corners)
+
+    def arrow(cx, cy, dx, dy, length, colour):  # solid triangle
+        w = length * 0.62
+        d.polygon([((cx + dx * length / 2) * n, (cy + dy * length / 2) * n),
+                   ((cx - dx * length / 2 + dy * w) * n, (cy - dy * length / 2 + dx * w) * n),
+                   ((cx - dx * length / 2 - dy * w) * n, (cy - dy * length / 2 - dx * w) * n)], fill=colour)
+
+    def disc():
+        d.ellipse((n * 0.03, n * 0.03, n * 0.97, n * 0.97), fill=fill, outline=edge, width=rim)
+
+    def symbol(name):
+        if name == "cross":
+            stroke((0.33, 0.33), (0.67, 0.67))
+            stroke((0.33, 0.67), (0.67, 0.33))
+        elif name == "circle":
+            d.ellipse((n * 0.29, n * 0.29, n * 0.71, n * 0.71), outline=ink, width=round(thick))
+        elif name == "square":
+            d.rounded_rectangle((n * 0.31, n * 0.31, n * 0.69, n * 0.69), n * 0.03, outline=ink, width=round(thick))
+        elif name == "triangle":
+            stroke((0.5, 0.27), (0.72, 0.64), (0.28, 0.64), (0.5, 0.27))
+        elif name == "windows":  # two overlapping panes
+            d.rectangle((n * 0.28, n * 0.3, n * 0.56, n * 0.53), outline=ink, width=round(n * 0.06))
+            d.rectangle((n * 0.42, n * 0.45, n * 0.73, n * 0.71), fill=ink)
+            d.rectangle((n * 0.48, n * 0.51, n * 0.67, n * 0.65), fill=fill)
+        elif name == "menu":
+            for y in (0.35, 0.5, 0.65):
+                stroke((0.32, y), (0.68, y), width=n * 0.07)
+        elif name == "home":
+            d.polygon([(n * x, n * y) for x, y in ((0.5, 0.24), (0.79, 0.52), (0.21, 0.52))], fill=ink)
+            d.rectangle((n * 0.31, n * 0.5, n * 0.69, n * 0.74), fill=ink)
+            d.rectangle((n * 0.44, n * 0.57, n * 0.56, n * 0.75), fill=fill)
+        elif name == "share":  # arrow leaving a tray
+            stroke((0.3, 0.52), (0.3, 0.72), (0.7, 0.72), (0.7, 0.52), width=n * 0.065)
+            stroke((0.5, 0.58), (0.5, 0.3), width=n * 0.065)
+            stroke((0.38, 0.38), (0.5, 0.26), (0.62, 0.38), width=n * 0.065)
+        elif name == "rays":
+            stroke((0.5, 0.52), (0.5, 0.27))
+            stroke((0.38, 0.6), (0.25, 0.42))
+            stroke((0.62, 0.6), (0.75, 0.42))
+            stroke((0.38, 0.72), (0.62, 0.72))
+        elif name == "mic":
+            d.rounded_rectangle((n * 0.41, n * 0.22, n * 0.59, n * 0.54), n * 0.09, fill=ink)
+            d.arc((n * 0.31, n * 0.3, n * 0.69, n * 0.65), 0, 180, fill=ink, width=round(n * 0.06))
+            stroke((0.5, 0.64), (0.5, 0.76), width=n * 0.06)
+            stroke((0.4, 0.77), (0.6, 0.77), width=n * 0.06)
+        elif name in ("plus", "minus"):
+            stroke((0.31, 0.5), (0.69, 0.5), width=n * 0.1)
+            if name == "plus":
+                stroke((0.5, 0.31), (0.5, 0.69), width=n * 0.1)
+        elif name == "capture":
+            d.rounded_rectangle((n * 0.29, n * 0.29, n * 0.71, n * 0.71), n * 0.07, outline=ink, width=round(n * 0.065))
+            d.ellipse((n * 0.41, n * 0.41, n * 0.59, n * 0.59), fill=ink)
         else:
-            text(glyph, col, n * 0.58)
+            text(name, 0.56)
+
+    if b < 4:
+        disc()
+        symbol(face[b][0])
     elif 11 <= b <= 14:
-        a = n / 3  # plus-shaped d-pad with the bound arm lit
-        d.rectangle((a, 2 * k, 2 * a, n - 2 * k), fill=BORDER)
-        d.rectangle((2 * k, a, n - 2 * k, 2 * a), fill=BORDER)
         dx, dy = [(0, -1), (0, 1), (-1, 0), (1, 0)][b - 11]
-        cx, cy = n / 2 + dx * (a - k), n / 2 + dy * (a - k)
-        d.rectangle((cx - a / 2, cy - a / 2, cx + a / 2, cy + a / 2), fill=AMBER)
+        if kind == "hitbox":  # a round button like the others, with an arrow on it
+            disc()
+            arrow(0.5 + dx * 0.02, 0.5 + dy * 0.02, dx, dy, 0.34, ink)
+        elif arm:  # pointed towards the middle of the cross
+            pts = [(-0.47, 0), (-0.14, -0.33), (0.37, -0.33), (0.47, -0.23), (0.47, 0.23), (0.37, 0.33), (-0.14, 0.33)]
+            for colour, f in ((edge, 1), (fill, 1 - 2.3 * rim / n)):
+                d.polygon([((0.5 + (x * dx - y * dy) * f) * n, (0.5 + (x * dy + y * dx) * f) * n) for x, y in pts], fill=colour)
+            arrow(0.5 + dx * 0.14, 0.5 + dy * 0.14, dx, dy, 0.28, ink)
+        else:  # the whole cross with this arm lit
+            for colour, g in ((edge, 0), (fill, rim / n)):
+                d.rounded_rectangle(((0.33 + g) * n, (0.03 + g) * n, (0.67 - g) * n, (0.97 - g) * n), n * 0.06, fill=colour)
+                d.rounded_rectangle(((0.03 + g) * n, (0.33 + g) * n, (0.97 - g) * n, (0.67 - g) * n), n * 0.06, fill=colour)
+            cx, cy, g = 0.5 + dx * 0.3, 0.5 + dy * 0.3, 0.17
+            d.rounded_rectangle(((cx - g) * n, (cy - g) * n, (cx + g) * n, (cy + g) * n), n * 0.06, fill=AMBER)
     else:
         label = short[b - 4 if b < 11 else b - 8]
-        d.rounded_rectangle((k / 2, n * 0.2, n - k / 2, n * 0.8), radius=3 * k, fill=BADGE, outline=MUTED, width=k)
-        text(label, BADGE_FG, n * (0.42 if len(label) < 3 else 0.34))
+        if b in SYMBOLS[kind]:
+            disc()
+            symbol(SYMBOLS[kind][b])
+        elif b in (7, 8):  # stick seen from above
+            disc()
+            d.ellipse((n * 0.17, n * 0.17, n * 0.83, n * 0.83), outline=mix(fill, ink, 0.45), width=round(n * 0.03))
+            text(label, 0.36)
+        elif b in (9, 10):  # bumper: wide, rounded on its outer side
+            left = b == 9
+            shape(0.02, 0.23, 0.98, 0.77, 0.24, (left, not left, False, False))
+            text(label, 0.4)
+        elif b in (LT, RT):  # trigger: tall, rounded on top
+            shape(0.11, 0.04, 0.89, 0.96, 0.36, (True, True, False, False))
+            text(label, 0.4, 0.55)
+        elif b == 20:  # touchpad, with a fingertip
+            shape(0.02, 0.17, 0.98, 0.83, 0.12)
+            d.ellipse((n * 0.41, n * 0.41, n * 0.59, n * 0.59), fill=ink)
+            d.ellipse((n * 0.32, n * 0.32, n * 0.68, n * 0.68), outline=ink, width=round(n * 0.045))
+        elif 16 <= b <= 19:
+            shape(0.06, 0.16, 0.94, 0.84, 0.3)
+            text(label, 0.4)
+        else:  # the PlayStation button
+            disc()
+            text(label, 0.42)
     return img.resize((size, size), Image.LANCZOS)
+
+
+def smooth(size, draw):
+    """A small transparent picture; draw(ImageDraw, n) paints it at 8 times the size."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (size * 8, size * 8), (0, 0, 0, 0))
+    draw(ImageDraw.Draw(img), size * 8)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def dot_icon(colour, hole=False, size=14):
+    def draw(d, n):
+        d.ellipse((n * 0.06, n * 0.06, n * 0.94, n * 0.94), fill=None if hole else colour, outline=colour,
+                  width=round(n * 0.2))
+    return smooth(size, draw)
+
+
+def arrow_icon(dx, dy, size=22):
+    return smooth(size, lambda d, n: d.polygon(arrow_points(n / 2, n / 2, dx, dy, n * 0.9), fill=FG))
 
 
 def check_icon(checked, size=18):
     from PIL import Image, ImageDraw
-    k = 4
+    k = 8
     n = size * k
     img = Image.new("RGB", (n, n), BG)
     d = ImageDraw.Draw(img)
@@ -1223,9 +1332,15 @@ def settings_window(eng, icon, ui_q, show, pos):
     head.grid(row=0, column=0, sticky="ew")
     head.columnconfigure(0, weight=1)
     ttk.Label(head, text="SOCD CLEANER", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-    dot = tk.Canvas(head, width=12, height=12, bg=BG, highlightthickness=0)
+    pictures = {}  # (function, arguments) -> PhotoImage; kept here because tkinter doesn't keep them alive
+
+    def picture(make, *args):
+        if (make, args) not in pictures:
+            pictures[make, args] = tk.PhotoImage(data=_png(make(*args)))
+        return pictures[make, args]
+
+    dot = tk.Label(head, bg=BG, bd=0, image=picture(dot_icon, MUTED))
     dot.grid(row=0, column=1, padx=(0, GAP // 2))
-    dot_item = dot.create_oval(1, 1, 11, 11, fill=MUTED, outline="")
     state = ttk.Label(head, text="STARTING", font=FONT_BOLD)
     state.grid(row=0, column=2)
 
@@ -1272,49 +1387,46 @@ def settings_window(eng, icon, ui_q, show, pos):
 
     # --- Play tab: what is pressed, what the game gets, and the rule ---
 
+    CELL = 36
+
     class LiveDisplay:
         """Every button of one controller. Filled = it reaches the game; ringed = pressed but cleaned away."""
 
         def __init__(self, parent, kind):
-            self.last, self.items = None, {}  # button index or direction name -> (canvas, shape, inner shape, label)
+            self.last, self.kind, self.items = None, kind, {}  # button index -> (canvas, picture on it)
             if kind == "hitbox":
-                board = self.canvas(parent, 9, 4, 36, 0)
+                board = self.canvas(parent, 9, 0)
                 for b, (col, row) in HITBOX_POS.items():
-                    self.button(board, kind, b, col, row, 36)
+                    self.button(board, b, col, row)
                 return
-            arrows = self.canvas(parent, 3, 4, 36, 0)
-            for d, (dx, dy) in VEC.items():
-                at = ((dx + 1.5) * 36, (dy + 2) * 36, dx, dy)
-                self.items[d] = (arrows, arrows.create_polygon(arrow_points(*at, 29), fill=OFF, outline=BORDER),
-                                 arrows.create_polygon(arrow_points(*at, 14), fill="", outline=""), None)
-            board = self.canvas(parent, 5, 4, 36, 1)
-            for n, b in enumerate(b for b in range(len(BUTTONS)) if not 11 <= b <= 14):
-                self.button(board, kind, b, n % 5, n // 5, 36)
+            arrows = self.canvas(parent, 3, 0)
+            for b, (dx, dy) in zip(range(11, 15), VEC.values()):
+                self.button(arrows, b, dx + 1, dy + 1.5)
+            board = self.canvas(parent, 5, 1)
+            for n, b in enumerate((0, 1, 2, 3, 15, 9, 10, LT, RT, 20, 4, 5, 6, 7, 8, 16, 17, 18, 19)):
+                self.button(board, b, n % 5, n // 5)
 
-        def canvas(self, parent, cols, rows, cell, column):
-            c = tk.Canvas(parent, width=cols * cell, height=rows * cell, bg=BG, highlightthickness=0)
+        def canvas(self, parent, cols, column):
+            c = tk.Canvas(parent, width=cols * CELL, height=4 * CELL, bg=BG, highlightthickness=0)
             c.grid(row=0, column=column, padx=(0, GAP * 2))
             return c
 
-        def button(self, c, kind, b, col, row, cell):
-            x, y, r = (col + 0.5) * cell, (row + 0.5) * cell, cell / 2 - 4
-            self.items[b] = (c, c.create_oval(x - r, y - r, x + r, y + r, fill=OFF, outline=BORDER, width=2),
-                             c.create_oval(x - r + 4, y - r + 4, x + r - 4, y + r - 4, fill="", outline=""),
-                             c.create_text(x, y, text=short_label(kind, b), fill=MUTED, font=FONT_SMALL))
+        def button(self, c, b, col, row):
+            self.items[b] = c, c.create_image((col + 0.5) * CELL, (row + 0.5) * CELL, image=self.icon(b, None))
+
+        def icon(self, b, state):
+            return picture(button_icon, self.kind, b, CELL - 4, state, True)
 
         def show(self, raw, sent, raw_dirs, sent_dirs):
             now = dict(enumerate(zip(raw, sent)))
-            now.update(zip(DIRS, zip(raw_dirs, sent_dirs)))
-            if now == self.last:  # redraw only on change
-                return
-            self.last = now
-            for k, (c, shape, inner, label) in self.items.items():
-                pressed, through = now[k]
-                colour = ACCENT if through else AMBER if pressed else None
-                c.itemconfigure(shape, fill=colour or OFF, outline=colour or BORDER)
-                c.itemconfigure(inner, fill=BG if pressed and not through else "")
-                if label:
-                    c.itemconfigure(label, fill=ON_ACCENT if through else FG if pressed else MUTED)
+            if self.kind != "hitbox":  # the arrows show directions, whichever buttons those are on
+                now.update(zip(range(11, 15), zip(raw_dirs, sent_dirs)))
+            old, self.last = self.last or {}, now
+            for b, (c, item) in self.items.items():
+                if now[b] != old.get(b, (False, False)):  # redraw only on change
+                    pressed, through = now[b]
+                    state = "sent" if through else "cut" if pressed else None
+                    c.itemconfigure(item, image=self.icon(b, state), tags=state or ())
 
     VEC = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
     live_area = ttk.Frame(play)
@@ -1346,10 +1458,7 @@ def settings_window(eng, icon, ui_q, show, pos):
                 key = ttk.Frame(box)
                 key.grid(row=1, column=0, sticky="w")
                 for n, (colour, text) in enumerate(((ACCENT, "Sent to game"), (AMBER, "Pressed, but cleaned away"))):
-                    spot = tk.Canvas(key, width=14, height=14, bg=BG, highlightthickness=0)
-                    spot.create_oval(1, 1, 13, 13, fill=colour, outline="")
-                    if n:
-                        spot.create_oval(4, 4, 10, 10, fill=BG, outline="")
+                    spot = tk.Label(key, bg=BG, bd=0, image=picture(dot_icon, colour, bool(n)))
                     spot.grid(row=0, column=n * 2, padx=(0, GAP // 2))
                     ttk.Label(key, text=text, style="Muted.TLabel").grid(row=0, column=n * 2 + 1, padx=(0, GAP * 2))
             else:
@@ -1408,13 +1517,11 @@ def settings_window(eng, icon, ui_q, show, pos):
     ttk.Label(binds, text="To change one, click it and press the button on the controller. Esc cancels.",
               style="Muted.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
     bind_btns, key_vars, key_widgets = {}, {}, []  # key_widgets: only shown with keyboard output
-    icons, kind = {}, [eng.kind]
+    kind = [eng.kind]
 
     def label_bind(d):
         b = bind[d]
-        if (kind[0], b) not in icons:
-            icons[kind[0], b] = tk.PhotoImage(data=_png(button_icon(kind[0], b)))
-        bind_btns[d].configure(text=" " + LAYOUTS[kind[0]][1][b], image=icons[kind[0], b], compound="left")
+        bind_btns[d].configure(text=" " + LAYOUTS[kind[0]][1][b], image=picture(button_icon, kind[0], b), compound="left")
 
     def stop_capture(_event=None):
         if capturing[0]:
@@ -1441,8 +1548,7 @@ def settings_window(eng, icon, ui_q, show, pos):
     for i, d in enumerate(DIRS):
         name = ttk.Frame(binds)
         name.grid(row=2 + i, column=0, sticky="w", pady=GAP // 2, padx=(0, GAP * 2))
-        ico = tk.Canvas(name, width=22, height=22, bg=BG, highlightthickness=0)
-        ico.create_polygon(arrow_points(11, 11, *VEC[d], 20), fill=FG, outline="")
+        ico = tk.Label(name, bg=BG, bd=0, image=picture(arrow_icon, *VEC[d]))
         ico.grid(row=0, column=0, padx=(0, GAP))
         ttk.Label(name, text=d.capitalize()).grid(row=0, column=1)
         bind_btns[d] = ttk.Button(binds, width=18, command=lambda d=d: start_capture(d))
@@ -1704,7 +1810,7 @@ def settings_window(eng, icon, ui_q, show, pos):
                         else ("WAITING", AMBER) if s.startswith(("Waiting", "Starting", "Controller disconnected"))
                         else ("PROBLEM", BAD))
         state.configure(text=word)  # the dot carries the colour; the word stays full-contrast
-        dot.itemconfigure(dot_item, fill=colour)
+        dot.configure(image=picture(dot_icon, colour))
         status.configure(text=s + ("\nKeys are paused while this window is in front." if eng.muted else ""))
         if eng.problem:
             retry_btn.grid(row=3, column=0, sticky="ew", pady=(GAP, 0))

@@ -87,6 +87,8 @@ for kind, (_, names, face, short) in LAYOUTS.items():
     assert len(names) == len(BUTTONS) and len(face) == 4 and len(short) == len(BUTTONS) - 8
     for b in range(len(BUTTONS)):
         assert button_icon(kind, b).size == (24, 24)
+        looks = [button_icon(kind, b, 32, state, True).tobytes() for state in (None, "sent", "cut")]
+        assert len(set(looks)) == 3, (kind, b)  # at rest, sent and cleaned away must look different
 
 # every theme must stay readable: text 4.5:1, graphics and controls 3:1 (WCAG AA)
 for name in THEMES:
