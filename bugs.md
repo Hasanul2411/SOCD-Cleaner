@@ -66,7 +66,7 @@ The window was also simplified: changes apply at once, so there are no unsaved e
 
 ## Open, needs something a code fix cannot give
 
-- [ ] **O1** `release/socd.exe` is older than the source. Rebuild it after the fixes.
+- [x] **O1** `release/socd.exe` was older than the source. Rebuilt with all fixes above.
 - [x] **O2** `docs/screenshot.png` showed the old window.
 - [ ] **O3** Windows shutting down used to leave the controller hidden. The program now puts it back when Windows announces the shutdown; still to be confirmed with a real restart.
 - [ ] **O4** Xbox One / Series pads over USB may report a different id, so hiding could miss them. Needs a real pad.
