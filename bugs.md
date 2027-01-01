@@ -48,6 +48,7 @@ The window was also simplified: changes apply at once, so there are no unsaved e
 - [x] **M15** A damaged settings file is discarded without a warning or a backup.
 - [x] **M16** The virtual pad of another program (HIDToXInput, DS4Windows) was never hidden, so the game got both the raw and the cleaned input.
 - [x] **M17** When HIDToXInput restarted, its new pad arrived while its old entry was still hidden, and Windows then never showed it to SOCD Cleaner.
+- [x] **M18** With another program's virtual pad connected, SOCD Cleaner could mistake its own pad for the other one (or the reverse) after a reconnect and read itself. It now checks which pad is which before opening one.
 
 ## Low
 

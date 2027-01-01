@@ -27,6 +27,7 @@ class Dev:
         World.next_id += 1
         self.id, self.name, self.guid, self.bad = World.next_id, name, guid, bad
         self.down, self.axes = set(), [0] * 6
+        self.born = time.monotonic()
         self.serial = 0  # ViGEm serial number, for virtual pads
         self.blind = False  # Windows knows the device but doesn't pass it on to programs
 
@@ -43,6 +44,8 @@ def virtual_dev(name):
 
 class World:
     next_id = 0
+    lag = 0.03
+    gone = []     # (device, until when the controller library still lists it)
     devs = []
     sent = []     # every (scancode, down) sent to the keyboard
     hidden = []   # HidHide's saved device list
@@ -57,6 +60,9 @@ class FakeController:
         self.dev = visible()[i]
         if self.dev.bad:
             raise RuntimeError("Could not open controller")
+
+    def as_joystick(self):
+        return types.SimpleNamespace(get_instance_id=lambda: self.dev.id)
 
     def attached(self):
         return self.dev in World.devs
@@ -86,11 +92,18 @@ class FakePad:
         return self.dev.serial
 
     def __del__(self):  # vgamepad unplugs the pad when the object is destroyed
-        World.devs.remove(self.dev)
+        unplug(self.dev)
+
+
+def unplug(dev):
+    World.devs.remove(dev)
+    World.gone.append((dev, time.monotonic() + World.lag))
 
 
 def visible():
-    return [d for d in World.devs if not d.blind]
+    now = time.monotonic()  # like the real library, notices changes a little later than Windows does
+    World.gone = [(d, t) for d, t in World.gone if t > now]
+    return [d for d, t in World.gone] + [d for d in World.devs if not d.blind and d.born < now - World.lag]
 
 
 def fake_modules():
@@ -147,6 +160,8 @@ def fake_instances(vid, pid, ours=()):
 
 
 socd.device_instances = fake_instances
+socd.listed_360 = lambda: [f"{ROOT_360}{d.serial:02d}" if d.serial else f"REAL{d.id}"
+                           for d in World.devs if not d.blind and d.guid == X360]
 socd.device_present = lambda i: i in fake_instances(0x045E, 0x028E)
 socd.virtual_root = lambda i: i if i.startswith(ROOT_360) else ""
 socd.missing_drivers = lambda: []  # GitHub's machines have no drivers; the result must not depend on that
@@ -277,7 +292,7 @@ def test_another_programs_virtual_pad():
             e.reload = True
             time.sleep(1.8)
             assert World.hidden == [ROOT_360 + "01"] and virtual_pads() == 1
-            World.devs.remove(source)
+            unplug(source)
             until(lambda: virtual_pads() == 0 and World.hidden == []
                   and e.status.startswith("Controller disconnected"), "nothing left behind when it stops")
     real, FakePad.get_index = FakePad.get_index, lambda self: 77  # the driver names it differently than we expect
@@ -302,14 +317,19 @@ def test_other_program_restarts_quickly():
     with Running([]) as e:
         source = virtual_dev("HIDToXInput pad")
         until(lambda: World.hidden, "hidden")
-        for _ in range(3):
-            World.devs.remove(source)
-            time.sleep(0.15)
+        for pause in (0.15, 0.15, 0.6, 1.2, 0.15):
+            unplug(source)
+            time.sleep(pause)
             source = virtual_dev("HIDToXInput pad")
             assert not source.blind, "its old entry was still hidden when the new pad arrived"
             until(lambda: World.hidden == [ROOT_360 + "01"] and virtual_pads() == 1, "picked up again")
             source.down = {13}
             until(lambda: e.device_views and next(iter(e.device_views.values()))[3][13], "and read")
+        unplug(source)
+        time.sleep(1)
+        for _ in range(20):  # must not start reading its own closing pad, over and over
+            assert virtual_pads() == 0 and World.hidden == [] and not e.device_views, e.status
+            time.sleep(0.05)
     World.hidden = [ROOT_360 + "01"]  # left behind, and the other program started before us
     with Running([]) as e:
         assert virtual_dev("HIDToXInput pad").blind

@@ -316,6 +316,23 @@ def is_virtual(instance_id):
     return bool(virtual_root(instance_id))
 
 
+def listed_360():
+    """Xbox 360-type controllers in the Windows list that the controller library reads, each as its
+    virtual_root, or its own id when it is real hardware."""
+    class Item(ctypes.Structure):
+        _fields_ = [("handle", w.HANDLE), ("type", w.DWORD)]
+    u, n, size = ctypes.windll.user32, w.UINT(256), ctypes.sizeof(Item)
+    items = (Item * n.value)()
+    found = []
+    for item in items[:max(0, ctypes.c_int(u.GetRawInputDeviceList(items, ctypes.byref(n), size)).value)]:
+        buf, length = ctypes.create_unicode_buffer(512), w.UINT(512)
+        u.GetRawInputDeviceInfoW(w.HANDLE(item.handle), 0x20000007, buf, ctypes.byref(length))  # RIDI_DEVICENAME
+        name = "\\".join(buf.value[4:].split("#")[:3])  # \\?\HID#ids#instance#{class} -> HID\ids\instance
+        if is_device(name, 0x045E, 0x028E):
+            found.append(virtual_root(name) or name.upper())
+    return found
+
+
 def own_root(pad):
     """virtual_root of a pad we made ourselves: ViGEm names its device after the pad's serial number."""
     try:
@@ -567,12 +584,14 @@ class Engine(threading.Thread):
                 pass  # HidHide not installed; reported when a controller connects
         slots = {}     # SDL instance id -> Slot, one per physical controller being cleaned
         virtual = set()  # instance ids of our own virtual pads: never read those back
-        pending = []   # (expiry time, its Slot) of virtual pads created but not yet seen in a scan
-        known = set()  # instance ids in the previous scan: whatever was there before a virtual pad can't be it
+        foreign = set()  # instance ids of Xbox 360-type pads known not to be ours
+        retired = {}     # virtual_root of pads we unplugged -> until when they may still linger in lists
+        unsure_since = None  # since when there is a pad that could be ours or somebody else's
         keys = {}      # key name currently held down -> its scancode
         next_scan = 0
         trouble = ""   # why a wanted controller could not be opened
         next_check = 0
+        dead = set()   # instance ids of pads that are gone but may still be listed
         blind_since = None  # since when Windows has another program's virtual pad that we are not shown
 
         def release():
@@ -583,17 +602,42 @@ class Engine(threading.Thread):
             """A controller went away: unplug its virtual pad and forget everything about it."""
             gone = slots.pop(jid)
             hider.show(gone.borrowed)
-            gone.close()
-            pending[:] = [p for p in pending if p[1] is not gone]  # or the next pad to appear is taken for it
+            unplug(gone)
 
-        def open_slot(i, name, guid, cfg, alone):
+        def unplug(slot):
+            if slot.pad:
+                retired[own_root(slot.pad)] = time.monotonic() + 2
+            slot.close()
+
+        def sort_out(new):
+            """Decide which newly listed 360-type pads are ours. Returns "wait" while the lists still
+            disagree, "reload" when only unplugging our own pads can tell, or "" when done."""
+            nonlocal unsure_since
+            unsure_since = unsure_since or time.monotonic()
+            late = time.monotonic() - unsure_since > 3
+            pads = [own_root(x.pad) for x in slots.values() if x.pad]
+            listed = [r for r in listed_360() if r in pads or retired.get(r, 0) < time.monotonic()]
+            missing = len(pads) - len(virtual)  # pads of ours that the library has not shown yet
+            settled = (sum(r in pads for r in listed) == len(pads) and 0 <= missing <= len(new)
+                       and len(listed) == len(new) + len(virtual) + len(foreign))
+            if not settled and not late:
+                return "wait"
+            if 0 < missing < len(new) and not late:
+                return "reload"
+            ours = new[:max(0, missing)]
+            virtual.update(ours)
+            foreign.update(j for j in new if j not in ours)
+            return ""
+
+        def open_slot(jid, i, name, guid, cfg, alone):
             slot = Slot(controller.Controller(i), name)
+            if slot.ctl.as_joystick().get_instance_id() != jid:
+                raise RuntimeError("the list of controllers just changed")
             if cfg["output"] != "pad":
                 return slot
             try:
                 import vgamepad
                 slot.pad = vgamepad.VX360Gamepad()
-                pending.append((time.monotonic() + 10, slot))
             except Exception as e:  # driver missing: keep reading so binding still works
                 slot.error = f"No virtual pad (is ViGEmBus installed?): {e}"
                 slot.retry = True
@@ -646,13 +690,18 @@ class Engine(threading.Thread):
                         release()
                         hider.unhide()
                         for slot in slots.values():
-                            slot.close()
+                            unplug(slot)
                         slots.clear()
-                        # virtual and pending are kept: Windows may still list the old pads for a moment
+                        unsure_since = None
                         self.device_views = {}
                         self.problem = False
                         self.status = "Starting"
                         time.sleep(0.3)  # let Windows remove the virtual pads before we look again
+                        for _ in range(40):
+                            pygame.event.pump()
+                            if not any(map(device_present, retired)):
+                                break
+                            time.sleep(0.05)
                         next_scan = 0
                         continue
 
@@ -662,7 +711,8 @@ class Engine(threading.Thread):
                         next_check = time.monotonic() + 0.02
                         for jid in [j for j, x in slots.items() if not all(map(device_present, x.borrowed))]:
                             lose(jid)
-                            virtual.add(jid)  # never reopen this one, however long SDL still lists it
+                            foreign.discard(jid)
+                            dead.add(jid)  # never reopen this one, however long SDL still lists it
                             next_scan = 0
                             self.status = "Controller disconnected - waiting for it to come back"
                             self.device_views = {}
@@ -684,27 +734,32 @@ class Engine(threading.Thread):
                             if not slots:
                                 self.status = f"Controller disconnected - waiting for {cfg['controller'].strip('*') or 'a controller'}"
                                 self.device_views = {}
-                        virtual &= set(present)
+                        for group in (virtual, foreign, dead):
+                            group &= set(present)
                         now = time.monotonic()
-                        pending[:] = [p for p in pending if p[0] > now]
                         want = cfg["controller"]
-                        for jid, (i, name, guid) in present.items():
-                            if (pending and jid not in known and jid not in slots and jid not in virtual
-                                    and guid_vid_pid(guid) in ((0x045E, 0x028E), (0, 0))):
-                                # shortcut: a real Xbox 360 pad plugged in during the seconds our own virtual pad
-                                # appears is taken for it and ignored; replug it, or track device paths if that bites
-                                virtual.add(jid)
-                                pending.pop(0)
-                        known = set(present)
+                        new = [j for j, (_, _, g) in present.items() if guid_vid_pid(g) in ((0x045E, 0x028E), (0, 0))
+                               and j not in virtual and j not in foreign and j not in dead]
+                        if new:
+                            verdict = sort_out(new)
+                            if verdict == "reload":
+                                self.reload = True
+                                continue
+                            if verdict == "wait":
+                                next_scan = now + 0.1
+                            else:
+                                new = []
+                        if not new:
+                            unsure_since = None
                         trouble = ""
                         for jid, (i, name, guid) in present.items():
-                            if jid in slots or jid in virtual:
+                            if jid in slots or jid in virtual or jid in dead or jid in new:
                                 continue
                             if len(slots) >= (MAX_PADS if want == ALL else 1) or (want not in ("", ALL) and name != want):
                                 continue
-                            twins = sum(j not in virtual and guid_vid_pid(g) == guid_vid_pid(guid) for j, (_, _, g) in present.items())
+                            twins = sum(j not in virtual and j not in dead and j not in new and guid_vid_pid(g) == guid_vid_pid(guid) for j, (_, _, g) in present.items())
                             try:
-                                slots[jid] = open_slot(i, name, guid, cfg, twins == 1 or (want == ALL and twins <= MAX_PADS))
+                                slots[jid] = open_slot(jid, i, name, guid, cfg, twins == 1 or (want == ALL and twins <= MAX_PADS))
                                 changed = True
                             except Exception as e:
                                 trouble = f"Error: could not open {name}: {e}"
@@ -714,7 +769,7 @@ class Engine(threading.Thread):
                         if blind and now - blind_since > 2 and not trouble:
                             trouble = ("Windows is not passing on the other program's virtual controller - "
                                        "restart that program (for example HIDToXInput)")
-                        self.names = sorted(x[1] for j, x in present.items() if j not in virtual)
+                        self.names = sorted(x[1] for j, x in present.items() if j not in virtual and j not in dead)
                         if slots and changed:
                             describe()
                             self.kind = controller_kind(next(iter(slots.values())).name)
