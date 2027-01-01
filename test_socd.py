@@ -1,5 +1,5 @@
 """Run: python test_socd.py"""
-from socd import is_virtual, missing_drivers, driver_installer, DRIVERS, Slot, ALL, Hider, guid_vid_pid, is_device, device_instances, nt_path, multi_sz, from_multi_sz, hidhide_code, Pair, THEMES, palette, contrast, controller_kind, button_icon, LAYOUTS, clean, scancode, INPUT, check_cfg, DEFAULTS, BUTTONS, autostart
+from socd import is_virtual, missing_drivers, driver_installer, DRIVERS, Slot, ALL, guid_vid_pid, is_device, device_instances, nt_path, multi_sz, from_multi_sz, hidhide_code, Pair, THEMES, palette, contrast, controller_kind, button_icon, LAYOUTS, clean, scancode, INPUT, check_cfg, DEFAULTS, BUTTONS, autostart
 import ctypes
 
 # single direction or nothing: every mode agrees
@@ -157,11 +157,4 @@ c1.axes[4] = 32767; s1.read(cfg2, e); assert e.pressed == 21   # LT counts as a 
 assert s1.read({**cfg2, "enabled": False}, e)[:2] == (0, 0)
 check_cfg({**DEFAULTS, "controller": ALL})
 
-h = Hider()
-try:
-    h.allow_self()
-    print("note: HidHide is installed on this machine")
-except OSError:
-    pass  # not installed here: must fail cleanly, and unhide must still be safe
-h.unhide()
 print("ok")

@@ -41,15 +41,15 @@ that one prompt cannot be avoided. Everything after it is automatic.
 
 1. Download [`release/socd.exe`](release/socd.exe) and put it in a folder you can write to, for
    example `Documents\SOCD` (not `Program Files`). Settings are saved next to it.
-2. Start `socd.exe`. If a driver is missing, the **Device** box shows an
+2. Start `socd.exe`. If a driver is missing, the **Play** tab shows an
    **Install missing drivers** button. Click it, confirm, and accept the Windows administrator
    prompt for each driver. (Keyboard-only users can skip this.)
 3. Restart Windows once if HidHide was just installed.
 
 That is all. You do **not** need to open HidHide's configuration tool, tick devices, or unplug the
 controller: while it runs, SOCD Cleaner adds itself to HidHide's allowed programs, hides every
-device entry of the real controller, and switches hiding on. When it quits it un-hides the
-controller again, so the stick works normally without it.
+device entry of the real controller, and switches hiding on. When it quits it puts all of that back,
+so the stick works normally without it. If it was ended by a crash, it does so the next time it starts.
 
 **Start SOCD Cleaner before the game.** A game that was already running keeps the connection to
 the real controller it opened earlier; restart the game if you see doubled inputs.
@@ -59,19 +59,17 @@ to other programs. If you would rather not trust a prebuilt file, [run it from s
 
 ## 3. First-time setup
 
-1. Plug in the controller and start `socd.exe`. The settings window opens on first run; afterwards
-   it starts in the system tray (double-click the tray icon to open it).
-2. Check the top-right status: **RUNNING** means a controller was found. **WAITING** means none is
-   connected. **PROBLEM** shows the reason in the line at the bottom.
-3. **Controller**: leave "(first one found)", pick yours, or choose "(all controllers)" for several players.
-4. **Output**: *Virtual Xbox pad* (needs the drivers above) or *Keyboard keys*.
-5. **SOCD mode**: pick the rule (table below).
-6. **Directions**: click the button next to Up, press the controller button you want for Up, and
-   repeat for Down, Left and Right. Esc cancels.
-7. Click **Save and apply**.
-8. Hold two opposite directions and watch **Live input**: *Pressed* shows what you hold, *Sent to
-   game* shows the cleaned result.
-9. Start the game. With virtual pad output, pick the **Xbox 360 controller** in the game if it asks.
+1. Plug in the controller and start `socd.exe`. The window opens on first run; afterwards the program
+   starts in the system tray (double-click the tray icon to open it).
+2. Wait for **RUNNING** at the top right. With a normal d-pad or leverless controller that is all:
+   the newest direction wins.
+3. Want a different rule? Pick it on the **Play** tab.
+4. Hold two opposite directions. In **Live input**, a filled button reaches the game and a ringed one
+   was cleaned away.
+5. Start the game. If it asks, pick the **Xbox 360 controller**.
+
+There is no Save button: every change is used and stored at once. **WAITING** at the top right means no
+controller is connected; **PROBLEM** means the line at the bottom says what is wrong.
 
 ## 4. Settings reference
 
@@ -85,24 +83,45 @@ to other programs. If you would rather not trust a prebuilt file, [run it from s
 | Neutral | nothing | nothing |
 | Up priority | nothing | Up |
 
-### Device
+### Corner filter
+
+On the **Play** tab, off by default. Pressing a corner (diagonal) on a d-pad often sends one of its two
+directions alone for a moment, before or after. The filter removes that: Down, Down-Right, Right becomes just
+Down-Right. To tell a slip from a real press it has to wait, so single directions pressed from neutral arrive
+15, 30 or 50 ms later; corners and direct left-right switches are not delayed. A quarter circle still works as
+long as each direction is held longer than the chosen time; if motions get lost, use *Light* or *Off*.
+
+### Options tab
 
 - **Controller** — "(first one found)", a specific one, or "(all controllers)": up to four controllers at once,
-  each with its own cleaned virtual pad, all using the same bindings, mode and pairs. With keyboard
+  each with its own cleaned virtual pad, all using the same rule, directions and pairs. With keyboard
   output they all drive the same keys. SOCD's own virtual pads are left out of the list.
+- **Send to the game as** — *Virtual Xbox pad*: the game sees a normal Xbox 360 controller; every button, stick
+  and trigger you have not bound passes straight through, and rumble is forwarded back to the real
+  controller. *Keyboard keys*: cleaned directions are sent as key presses; nothing else is sent. Keys are
+  paused while SOCD Cleaner's own window is in front, so it doesn't type into itself.
+- **Directions move the** — d-pad, left stick (full tilt), or both.
 - **Hide the real controller from games** — on by default with pad output; see [Install](#2-install).
   The status line says whether hiding worked.
-- **Output** — *Virtual Xbox pad*: the game sees a normal Xbox 360 controller; every button, stick
-  and trigger you have not bound passes straight through, and rumble is forwarded back to the real
-  controller. *Keyboard keys*: cleaned directions are sent as key presses; nothing else is sent.
-- **Pad directions go to** — d-pad, left stick (full tilt), or both.
 
-### Directions
+### Using it after HIDToXInput, DS4Windows and similar
 
-- Any button, LT or RT can be a direction. Binding a button that is already used swaps the two.
-- **Keyboard key** (keyboard output only) — one character, or `up` `down` `left` `right` `space`
+SOCD Cleaner can clean the virtual Xbox pad another program makes: controller → HIDToXInput → SOCD Cleaner → game.
+
+1. Start the other program first. It should keep hiding the original controller.
+2. In SOCD Cleaner, leave **Send to the game as** on *Virtual Xbox pad* and hiding on.
+3. If other controllers are plugged in too, choose the other program's pad under **Options → Controller**
+   (normally listed as an Xbox 360 controller).
+4. The line at the bottom should end with "the other program's virtual controller is hidden from games".
+   The game then sees only the cleaned pad.
+
+### Buttons tab
+
+- Any button, LT or RT can be a direction: click the direction, then press the button. Using a button
+  that is already taken swaps the two.
+- **Keyboard key** (only shown with keyboard output) — one character, or `up` `down` `left` `right` `space`
   `enter` `tab` `shift` `ctrl` `alt`.
-- The controller family (Xbox, PlayStation, Nintendo Switch) is detected from its name, and
+- The controller family (Xbox, PlayStation, Nintendo Switch, leverless) is detected from its name, and
   buttons are shown with that family's names and glyphs. Unknown controllers, and PlayStation pads
   running through Steam Input or DS4Windows, show as Xbox.
 
@@ -112,14 +131,13 @@ Unticked, pad output mirrors the real controller unchanged and keyboard output s
 
 ## 5. Button pairs
 
-The **Button pairs** tab applies a priority rule to any two buttons — face buttons, shoulders,
+**Button pairs** on the **Buttons** tab apply a rule to any two other buttons — face buttons, shoulders,
 triggers — like hitboxer's mappings.
 
-1. Open the **Button pairs** tab and click **+ Add pair**.
-2. Click **Button 1**, press a controller button; do the same for **Button 2**.
-3. Pick the **Rule**.
+1. Click **+ Add pair**.
+2. Click each of its two buttons and press the controller button you want.
+3. Pick the rule.
 4. With keyboard output, type a key for each button (leave empty to send nothing).
-5. Click **Save and apply**.
 
 | Rule | Both held |
 |---|---|
@@ -150,7 +168,7 @@ disconnects (it reconnects by itself) or the virtual pad cannot be created.
 
 ## 7. Themes
 
-**Appearance → Theme** switches the look instantly without interrupting the controller: Midnight
+**Options → Theme** switches the look instantly without interrupting the controller: Midnight
 (default), Daylight, Kazuya, Heihachi, Bryan, Fahkumram and Reina. The character themes are
 original colour palettes named after who inspired them; no game artwork is used.
 
@@ -158,21 +176,22 @@ original colour palettes named after who inspired them; no game artwork is used.
 
 | Problem | Fix |
 |---|---|
-| "No virtual pad (is ViGEmBus installed?)" | Click **Install missing drivers** in the Device box, or install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) yourself, then **Save and apply**. Or switch **Output** to *Keyboard keys*. |
-| Inputs arrive twice / cleaning has no effect in game | The game still sees the real controller. Check the status line: it must end with "real controller hidden from games". If it does, the game was started before SOCD Cleaner — restart the game. If it says HidHide is not installed, click **Install missing drivers** and restart Windows. |
+| "No virtual pad (is ViGEmBus installed?)" | Click **Install missing drivers** on the Play tab, or install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases) yourself, then **Try again**. Or send *Keyboard keys* instead (Options tab). |
+| Inputs arrive twice / cleaning has no effect in game | The game still sees the real controller. Check the status line: it must end with "real controller hidden from games". If it does, the game was started before SOCD Cleaner — restart the game. If it says HidHide is not installed, click **Install missing drivers** if it is shown, and restart Windows. If it says another program is using HidHide, close that program and click **Try again**. |
 | Status says "could not identify the real controller" | Windows did not report the controller's USB ids. Hide it once by hand in HidHide Configuration Client (tick every entry of the controller), or switch the controller to another mode (for example PS4 instead of PC). |
-| The real controller stays dead after a crash | Start SOCD Cleaner and quit it from the tray; that un-hides it. Or untick it in HidHide Configuration Client. |
+| The real controller stays dead after a crash | Start SOCD Cleaner and quit it from the tray; that un-hides it. If it was left hidden by an older version, untick it once in HidHide Configuration Client. |
 | Status stays **WAITING** | Check the controller in Windows *Set up USB game controllers* (`joy.cpl`). |
 | Controller connected but not listed | Download `gamecontrollerdb.txt` from [SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB), put it next to `socd.exe`, restart. |
 | Keyboard output ignored by the game | Games running as administrator ignore input from normal programs: run `socd.exe` as administrator too. |
 | Button names look wrong (PlayStation pad shows A/B/X/Y) | The pad is reporting as Xbox (Steam Input, DS4Windows). Bindings still work; only the labels differ. |
 | "SOCD Cleaner is already running" | It is in the system tray; double-click its icon. |
-| Settings lost | `socd_config.json` next to the exe was damaged or the folder is read-only; defaults are used. Move the exe to a writable folder. |
+| Settings lost | `socd_config.json` next to the exe was damaged or the folder is read-only; defaults are used. A damaged file is kept as `socd_config.bad.json`. Move the exe to a writable folder. |
 
 ## 9. Limits
 
 - Stick directions cannot be bound, only buttons and triggers.
-- Two identical controllers cannot be told apart by name; use "(all controllers)" to clean both.
+- Two identical controllers cannot be told apart. While both are connected they are only hidden from games
+  with "(all controllers)", which cleans both.
 - All controllers share one set of bindings, mode and pairs.
 - A real Xbox 360 pad plugged in during the few seconds after SOCD Cleaner starts may be ignored; replug it.
 - Many games and tournaments restrict SOCD modes (for example last-input-priority) or input
@@ -185,19 +204,22 @@ Requirements: [Python 3.12](https://www.python.org/downloads/) and [Git](https:/
 ```
 git clone https://github.com/Hasanul2411/SOCD-Cleaner.git
 cd SOCD-Cleaner
-set VGAMEPAD_SKIP_VIGEMBUS_INSTALL=true
+$env:VGAMEPAD_SKIP_VIGEMBUS_INSTALL = "true"
 pip install -r requirements.txt
 python socd.py
 ```
 
-`VGAMEPAD_SKIP_VIGEMBUS_INSTALL` stops the `vgamepad` package from launching its own driver
+These are PowerShell commands. `VGAMEPAD_SKIP_VIGEMBUS_INSTALL` stops the `vgamepad` package from launching its own driver
 installer; install ViGEmBus yourself from the link above.
 
 Run the tests:
 
 ```
 python test_socd.py
+python test_app.py
 ```
+
+`test_app.py` runs the whole program against a pretend controller and drivers; neither test changes HidHide.
 
 Build the exe (this is what [the build workflow](https://github.com/Hasanul2411/SOCD-Cleaner/actions) runs on every push):
 

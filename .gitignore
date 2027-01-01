@@ -1,5 +1,8 @@
 __pycache__/
 socd_config.json
+socd_config.bad.json
+socd_hidden.json
+.pytest_cache/
 build/
 dist/
 *.spec

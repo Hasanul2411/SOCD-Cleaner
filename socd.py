@@ -18,15 +18,22 @@ from pathlib import Path
 
 CFG_PATH = Path(sys.argv[0]).resolve().with_name("socd_config.json")
 DB_PATH = CFG_PATH.with_name("gamecontrollerdb.txt")
+JOURNAL_PATH = CFG_PATH.with_name("socd_hidden.json")  # what we changed in HidHide and must undo, even after a crash
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 DIRS = ("up", "down", "left", "right")
 ARROW = {"up": "↑", "down": "↓", "left": "←", "right": "→"}
 MODES = {"last": "Last input priority", "last_nr": "Last input, no re-press",
          "first": "First input priority", "neutral": "Neutral", "up": "Up priority"}
+MODE_HELP = {"last": "The newest direction wins. Let go of it and the older one comes back.",
+             "last_nr": "The newest direction wins. The older one must be pressed again.",
+             "first": "The direction held first wins.", "neutral": "Opposite directions cancel out.",
+             "up": "Up beats Down. Left and Right cancel out."}
 # Rules for a free pair of buttons (hitboxer's OPPOSITE / OPPOSITE-no-repress / NEUTRAL, plus two more).
 PAIR_MODES = {"last": "Last pressed wins", "last_nr": "Last pressed wins, no re-press",
               "first": "First pressed wins", "neutral": "Both cancel out", "a": "Button 1 always wins"}
+# Corner filter: how long (ms) a single direction next to a corner may last and still count as a slip.
+CORNERS = {0: "Off", 15: "Light (15 ms)", 30: "Normal (30 ms)", 50: "Strong (50 ms)"}
 MAX_PAIRS = 8
 ALL, MAX_PADS = "*", 4  # config value for "clean every controller"; XInput has four player slots
 OUTPUTS = {"pad": "Virtual Xbox pad", "keyboard": "Keyboard keys"}
@@ -41,23 +48,14 @@ NSDL, LT, RT = 21, 21, 22
 XBITS = [0x1000, 0x2000, 0x4000, 0x8000, 0x0020, 0x0400, 0x0010, 0x0040, 0x0080,
          0x0100, 0x0200, 0x0001, 0x0002, 0x0004, 0x0008]
 
-# Hitbox layout: physical (col, row) grid positions for each SDL button index on a leverless board.
-# Row 0 = top modifier row, row 1 = face buttons, row 3 = movement row.
-# SDL button indices: 0=A,1=B,2=X,3=Y,4=Back,5=Guide,6=Start,
-#   9=LB,10=RB,11=DU,12=DD,13=DL,14=DR,21=LT(axis),22=RT(axis)
-HITBOX_POS = {
-    # top row: LT RT  gap  LB RB  gap  Back Start Guide
-    21: (0, 0), 22: (1, 0),
-    9:  (3, 0), 10: (4, 0),
-    4:  (6, 0), 6:  (7, 0), 5: (8, 0),
-    # face button row (Tekken 1234: Y=1, X=2, B=3/RK, A=4/LK on a leverless)
-    3:  (3, 1), 2: (4, 1), 1: (5, 1), 0: (6, 1),
-    # movement row: Left Down Right  Up
-    13: (0, 3), 12: (1, 3), 14: (2, 3),
-    11: (3, 3),
-}
+# Where each button sits on a leverless board, as (column, row): directions under the left hand with Up
+# at the thumb, the eight attack buttons under the right, and the small buttons along the top and bottom.
+HITBOX_POS = {4: (0, 0), 5: (1, 0), 6: (2, 0), 7: (4, 0), 8: (5, 0), 15: (6, 0), 20: (7, 0),
+              13: (0, 1), 12: (1, 1), 14: (2, 1), 2: (4, 1), 3: (5, 1), 10: (6, 1), 9: (7, 1),
+              0: (4, 2), 1: (5, 2), 22: (6, 2), 21: (7, 2),
+              11: (3, 3), 16: (5, 3), 17: (6, 3), 18: (7, 3), 19: (8, 3)}
 
-DEFAULTS = {"controller": "", "mode": "last", "output": "pad", "pad_target": "dpad", "enabled": True, "theme": "Midnight", "hide": True,
+DEFAULTS = {"controller": "", "mode": "last", "output": "pad", "pad_target": "dpad", "enabled": True, "corner": 0, "theme": "Midnight", "hide": True,
             "bind": {"up": 11, "down": 12, "left": 13, "right": 14},
             "keys": {"up": "w", "down": "s", "left": "a", "right": "d"},
             "pairs": []}  # each: {"a": button, "b": button, "mode": PAIR_MODES key, "key_a": "", "key_b": ""}
@@ -103,6 +101,36 @@ class Pair:
         return 0 if v == self.blocked else v
 
 
+class CornerFilter:
+    """Sends a corner (diagonal) without the single direction that slips in just before or after it.
+    The only way to know that a direction was a slip is to wait, so straight directions pressed from
+    neutral, and those left over from a corner, are held back for up to the window."""
+    SEEN = 0.017  # one 60 Hz frame: a held-back tap is replayed at least this long, so the game notices it
+
+    def __init__(self):
+        self.now = self.out = (0, 0)   # direction held, direction sent
+        self.since = self.replay = 0   # when the held one began; when a replayed tap ends
+
+    def update(self, x, y, window, t):
+        new = (x, y)
+        if new != self.now:
+            old, held = self.now, t - self.since
+            self.now, self.since = new, t
+            if self.replay:  # pressed again during a replay: end that tap first, so two taps stay two
+                self.replay, self.out = 0, (0, 0)
+            if new == (0, 0) and self.out == (0, 0) and old != (0, 0):  # a tap shorter than the window
+                self.out, self.replay = old, t + max(held, self.SEEN)
+        if self.replay:
+            if t < self.replay:
+                return self.out
+            self.replay, self.out = 0, (0, 0)
+        straight = (x == 0) != (y == 0)
+        near = self.out == (0, 0) or (all(self.out) and (x == self.out[0] or y == self.out[1]))
+        if not (straight and near and t - self.since < window):
+            self.out = new
+        return self.out
+
+
 # --- keyboard output (scancodes, because games ignore virtual-key-only input) ---
 
 class KEYBDINPUT(ctypes.Structure):
@@ -121,6 +149,11 @@ NAMED_KEYS = {"up": (0x48, 1), "down": (0x50, 1), "left": (0x4B, 1), "right": (0
               "shift": (0x2A, 0), "ctrl": (0x1D, 0), "alt": (0x38, 0)}
 
 
+# Scancode of each key on a US keyboard, used when the active layout (Arabic, Bengali...) has no such letter.
+US_KEYS = {c: first + i for first, row in ((0x02, "1234567890-="), (0x10, "qwertyuiop[]"), (0x1E, "asdfghjkl;'"),
+                                           (0x2C, "zxcvbnm,./")) for i, c in enumerate(row)}
+
+
 def scancode(name):
     """Key name -> (scancode, extended flag). Accepts one character or a name from NAMED_KEYS."""
     name = name.strip().lower()
@@ -128,14 +161,16 @@ def scancode(name):
         return NAMED_KEYS[name]
     if len(name) == 1:
         u = ctypes.windll.user32
-        sc = u.MapVirtualKeyW(u.VkKeyScanW(ord(name)) & 0xFF, 0)
+        vk = u.VkKeyScanW(ord(name)) & 0xFF
+        sc = US_KEYS.get(name) if vk == 0xFF else u.MapVirtualKeyW(vk, 0)  # 0xFF: not on the active layout
         if sc:
             return sc, 0
     raise ValueError(f"Unknown key {name!r}: use one character or {'/'.join(NAMED_KEYS)}")
 
 
-def send_key(name, down):
-    sc, ext = scancode(name)
+def send_key(key, down):
+    """key: a scancode() result, so a key is always released with the code it was pressed with."""
+    sc, ext = key
     inp = INPUT(type=1, ki=KEYBDINPUT(0, sc, 0x8 | ext | (0 if down else 0x2), 0, 0))
     ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(inp))
 
@@ -150,7 +185,7 @@ def check_cfg(cfg):
         pairs = cfg["pairs"]
         ok = (cfg["mode"] in MODES and cfg["output"] in OUTPUTS and cfg["pad_target"] in TARGETS
               and isinstance(cfg["controller"], str) and isinstance(cfg["enabled"], bool)
-              and isinstance(cfg["hide"], bool)
+              and isinstance(cfg["hide"], bool) and type(cfg["corner"]) is int and cfg["corner"] in CORNERS
               and cfg["theme"] in THEMES and all(button(cfg["bind"][d]) for d in DIRS)
               and isinstance(pairs, list) and len(pairs) <= MAX_PAIRS
               and all(button(p["a"]) and button(p["b"]) and p["mode"] in PAIR_MODES
@@ -168,7 +203,12 @@ def check_cfg(cfg):
         raise ValueError("A keyboard key is used twice")
 
 
+load_note = ""  # why the saved settings could not be used; shown in the settings window
+
+
 def load_cfg():
+    global load_note
+    load_note = ""
     cfg = json.loads(json.dumps(DEFAULTS))
     try:
         saved = json.loads(CFG_PATH.read_text())
@@ -178,8 +218,17 @@ def load_cfg():
         if cfg["theme"] not in THEMES:  # theme removed in an update: keep the rest of the settings
             cfg["theme"] = DEFAULTS["theme"]
         check_cfg(cfg)
-    except (OSError, ValueError, TypeError):
-        return json.loads(json.dumps(DEFAULTS))  # missing or corrupt config: start from defaults
+    except FileNotFoundError:
+        pass  # first run
+    except (OSError, ValueError, TypeError) as e:
+        load_note = f"Your saved settings could not be used ({e}), so the defaults are active."
+        try:
+            bad = CFG_PATH.with_name("socd_config.bad.json")
+            bad.write_bytes(CFG_PATH.read_bytes())
+            load_note += f" The old file was kept as {bad.name}."
+        except OSError:
+            pass
+        return json.loads(json.dumps(DEFAULTS))
     return cfg
 
 
@@ -192,19 +241,18 @@ def save_cfg(cfg):
 def autostart(turn_on=None):
     """Read (no argument) or set the per-user 'start with Windows' entry. No admin needed."""
     import winreg
+    if getattr(sys, "frozen", False):
+        cmd = f'"{sys.executable}"'
+    else:  # pythonw: no console window at login
+        cmd = f'"{sys.executable.replace("python.exe", "pythonw.exe")}" "{Path(sys.argv[0]).resolve()}"'
     if turn_on is None:
         try:  # read-only open, so a locked-down registry can't break the tray menu
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-                winreg.QueryValueEx(key, "SOCD Cleaner")
-            return True
+                return winreg.QueryValueEx(key, "SOCD Cleaner")[0] == cmd  # an entry for a moved exe starts nothing
         except OSError:
             return False
     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
         if turn_on:
-            if getattr(sys, "frozen", False):
-                cmd = f'"{sys.executable}"'
-            else:  # pythonw: no console window at login
-                cmd = f'"{sys.executable.replace("python.exe", "pythonw.exe")}" "{Path(sys.argv[0]).resolve()}"'
             winreg.SetValueEx(key, "SOCD Cleaner", 0, winreg.REG_SZ, cmd)
         else:
             try:
@@ -227,34 +275,49 @@ def guid_vid_pid(guid):
 
 def is_device(instance_id, vid, pid):
     """Does this Windows device instance id belong to vid:pid? Covers USB / HID ("VID_0F0D&PID_0184")
-    and Bluetooth HID ("VID&0002054C_PID&09CC")."""
-    return bool(re.search(rf"VID(_|&[0-9A-F]{{4}}){vid:04X}[&_]PID[_&]{pid:04X}", instance_id.upper()))
+    and Bluetooth, classic ("VID&0002054C_PID&09CC") or low energy ("VID&02045E_PID&0B13")."""
+    return bool(re.search(rf"VID(_|&(?:[0-9A-F]{{2}}){{1,2}}){vid:04X}[&_]PID[_&]{pid:04X}", instance_id.upper()))
 
 
-def device_instances(vid, pid):
+def device_instances(vid, pid, ours=()):
     """Instance ids of every connected device node of that controller. An Xbox-style pad has a USB
-    node and a HID node, and games reach it through either, so all of them must be hidden."""
+    node and a HID node, and games reach it through either, so all of them must be hidden. Virtual pads
+    of other programs (HIDToXInput, DS4Windows...) count too; ours, given by their virtual_root, never do."""
     cm, n = ctypes.windll.cfgmgr32, w.ULONG()
     if cm.CM_Get_Device_ID_List_SizeW(ctypes.byref(n), None, 0x100):  # 0x100 = present devices only
         return []
     buf = ctypes.create_unicode_buffer(n.value)
     if cm.CM_Get_Device_ID_ListW(None, buf, n.value, 0x100):
         return []
-    return [i for i in buf[:n.value].split("\0") if i and is_device(i, vid, pid) and not is_virtual(i)]
+    return [i for i in buf[:n.value].split("\0") if i and is_device(i, vid, pid) and virtual_root(i) not in ours]
+
+
+def virtual_root(instance_id):
+    """Upper-case id of the virtual controller this device node is, or belongs to; "" for real hardware.
+    Virtual ones hang off a software bus such as ViGEm, which is itself root-enumerated."""
+    cm, node, buf = ctypes.windll.cfgmgr32, w.DWORD(), ctypes.create_unicode_buffer(256)
+    if cm.CM_Locate_DevNodeW(ctypes.byref(node), instance_id, 0):
+        return ""
+    root = instance_id.upper()
+    for _ in range(3):
+        if cm.CM_Get_Parent(ctypes.byref(node), node, 0) or cm.CM_Get_Device_IDW(node, buf, 256, 0):
+            return ""
+        if buf.value.upper().startswith("ROOT\\"):
+            return root
+        root = buf.value.upper()
+    return ""
 
 
 def is_virtual(instance_id):
-    """True for devices made by a software bus such as ViGEm (our own virtual pads, which share
-    the ids of a real Xbox 360 pad): one of their nearest ancestors is root-enumerated."""
-    cm, node, buf = ctypes.windll.cfgmgr32, w.DWORD(), ctypes.create_unicode_buffer(256)
-    if cm.CM_Locate_DevNodeW(ctypes.byref(node), instance_id, 0):
-        return False
-    for _ in range(3):
-        if cm.CM_Get_Parent(ctypes.byref(node), node, 0) or cm.CM_Get_Device_IDW(node, buf, 256, 0):
-            return False
-        if buf.value.upper().startswith("ROOT\\"):
-            return True
-    return False
+    return bool(virtual_root(instance_id))
+
+
+def own_root(pad):
+    """virtual_root of a pad we made ourselves: ViGEm names its device after the pad's serial number."""
+    try:
+        return f"USB\\VID_045E&PID_028E\\{pad.get_index():02d}"
+    except Exception:
+        return "unknown"  # matches no device, so nothing virtual gets hidden
 
 
 # Kernel drivers the virtual-pad output needs: Windows service name -> bundled official installer.
@@ -311,6 +374,12 @@ def nt_path(path):
     return buf.value + path[2:]
 
 
+def own_exe():
+    """The program file Windows really runs; sys.executable is only a launcher in a venv or Store Python."""
+    buf = ctypes.create_unicode_buffer(1024)
+    return buf.value if ctypes.windll.kernel32.GetModuleFileNameW(None, buf, 1024) else sys.executable
+
+
 def multi_sz(strings):
     return ("".join(x + "\0" for x in strings) + "\0").encode("utf-16-le") if strings else b"\0\0\0\0"
 
@@ -330,7 +399,13 @@ class Hider:
     ADD_SESSION, CLR_SESSION = 2056, 2057
 
     def __init__(self):
-        self.h, self.session, self.added = None, False, []
+        self.session, self.inverse = False, False
+        self.added, self.turned_on = [], False  # what unhide() must undo; kept on disk so a crash can't lose it
+        try:
+            left = json.loads(JOURNAL_PATH.read_text())
+            self.added, self.turned_on = [str(i) for i in left["added"]], bool(left["turned_on"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
         self.k = ctypes.WinDLL("kernel32", use_last_error=True)
         self.k.CreateFileW.restype = ctypes.c_void_p
         self.k.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD, ctypes.c_void_p]
@@ -338,34 +413,46 @@ class Hider:
                                            ctypes.POINTER(w.DWORD), ctypes.c_void_p]
         self.k.CloseHandle.argtypes = [ctypes.c_void_p]
 
+    def _journal(self):
+        try:
+            if self.added or self.turned_on:
+                JOURNAL_PATH.write_text(json.dumps({"added": self.added, "turned_on": self.turned_on}))
+            else:
+                JOURNAL_PATH.unlink(missing_ok=True)
+        except OSError:
+            pass  # read-only folder: hiding still works, only crash recovery is lost
+
     def _io(self, function, data=None, out=0):
         """out: 0 = nothing back, 1 = one BOOLEAN, -1 = a list of unknown size (ask for the size first)."""
-        if self.h is None:
-            h = self.k.CreateFileW(r"\\.\HidHide", 0x80000000, 7, None, 3, 0x80, None)  # GENERIC_READ, share all, OPEN_EXISTING
-            if h in (None, ctypes.c_void_p(-1).value):
-                raise ctypes.WinError(ctypes.get_last_error())
-            self.h = h
+        # opened per call: HidHide lets in one program at a time, and its own configuration tool needs a turn too
+        h = self.k.CreateFileW(r"\\.\HidHide", 0x80000000, 7, None, 3, 0x80, None)  # GENERIC_READ, share all, OPEN_EXISTING
+        if h in (None, ctypes.c_void_p(-1).value):
+            raise ctypes.WinError(ctypes.get_last_error())
         got = w.DWORD()
 
         def call(buf, size):
-            if not self.k.DeviceIoControl(self.h, hidhide_code(function), data, len(data or b""), buf, size, ctypes.byref(got), None):
+            if not self.k.DeviceIoControl(h, hidhide_code(function), data, len(data or b""), buf, size, ctypes.byref(got), None):
                 raise ctypes.WinError(ctypes.get_last_error())
-        if out == 0:
-            call(None, 0)
-            return b""
-        if out < 0:
-            call(None, 0)
-            out = got.value
-        buf = ctypes.create_string_buffer(max(out, 1))
-        call(buf, out)
-        return buf.raw[:got.value]
+        try:
+            if out == 0:
+                call(None, 0)
+                return b""
+            if out < 0:
+                call(None, 0)
+                out = got.value
+            buf = ctypes.create_string_buffer(max(out, 1))
+            call(buf, out)
+            return buf.raw[:got.value]
+        finally:
+            self.k.CloseHandle(h)
 
     def allow_self(self):
         """Put this program on HidHide's application list so it can still read the hidden controller."""
-        me = nt_path(sys.executable)
+        me = nt_path(own_exe())
         apps = from_multi_sz(self._io(self.GET_APPS, out=-1))
         listed = [a for a in apps if a.lower() == me.lower()]
-        if self._io(self.GET_INVERSE, out=1) == b"\1":  # inverse mode: the list is a block list
+        self.inverse = self._io(self.GET_INVERSE, out=1) == b"\1"
+        if self.inverse:  # the list is a block list: programs not on it still see everything
             if listed:
                 self._io(self.SET_APPS, multi_sz([a for a in apps if a not in listed]))
         elif not listed:
@@ -381,23 +468,55 @@ class Hider:
             have = {d.lower() for d in devs}
             new = [i for i in ids if i.lower() not in have]
             if new:
-                self._io(self.SET_DEVS, multi_sz(devs + new))
                 self.added += new
+                self._journal()  # before the change, so there is no moment where a crash leaves it unrecorded
+                self._io(self.SET_DEVS, multi_sz(devs + new))
         if self._io(self.GET_ON, out=1) != b"\1":
+            self.turned_on = True
+            self._journal()
             self._io(self.SET_ON, b"\1")
 
+    def show(self, ids):
+        """Un-hide just these (never raises). ViGEm reuses ids, so a virtual pad that is gone must not stay
+        listed: the next pad with its id could be ours, and no game would see that."""
+        if self.session:
+            return self.unhide()
+        gone = {i.lower() for i in ids} & {a.lower() for a in self.added}
+        if gone:
+            try:
+                self._io(self.SET_DEVS, multi_sz([d for d in from_multi_sz(self._io(self.GET_DEVS, out=-1))
+                                                  if d.lower() not in gone]))
+                self.added = [a for a in self.added if a.lower() not in gone]
+            except OSError:
+                pass
+            self._journal()
+
     def unhide(self):
-        """Give the real controller back (best effort; never raises)."""
+        """Undo everything hide() changed, in this run or one that crashed (never raises).
+        Whatever HidHide refuses stays recorded and is tried again next time."""
         try:
             if self.session:
                 self._io(self.CLR_SESSION)
-            elif self.added:
+                self.session = False
+            if self.added:
                 gone = {a.lower() for a in self.added}
                 self._io(self.SET_DEVS, multi_sz([d for d in from_multi_sz(self._io(self.GET_DEVS, out=-1))
                                                   if d.lower() not in gone]))
+                self.added = []
+            if self.turned_on:
+                self._io(self.SET_ON, b"\0")
+                self.turned_on = False
         except OSError:
             pass
-        self.session, self.added = False, []
+        self._journal()
+
+
+def hide_problem(e):
+    """Why HidHide could not hide the controller, in words for the status line."""
+    why = {2: "HidHide is not installed (or Windows needs a restart)",
+           5: "another program, such as HidHide Configuration Client, is using HidHide"}.get(
+               getattr(e, "winerror", None), f"HidHide refused ({e})")
+    return why + ", so games still see the real controller"
 
 
 # --- engine: polls the controller at ~1 kHz on its own thread ---
@@ -411,11 +530,11 @@ class Engine(threading.Thread):
         self.status = "Starting"
         self.names = []      # physical controllers currently visible, for the settings window
         self.pressed = None  # last button pressed, for binding capture
-        self.view = ((), 0, 0)  # (raw held directions, cleaned x, cleaned y) for the live viewer
         self.kind = "xbox"   # controller family of the open controller: picks button names and icons
-        # Full per-device view for the live input display:
-        # dict of slot_name -> (raw_btn list, cleaned_btn list, pair_values list, cleaned_x, cleaned_y, kind)
-        self.device_views = {}
+        self.device_views = {}   # for the live display: SDL instance id -> (name, kind) + live_state(); replaced, never edited
+        self.muted = False       # set by the settings window while it has the keyboard, so we don't type into it
+        self.problem = False     # a driver was missing or busy: Save tries again
+        self.installing = False  # driver installers are running (survives a rebuild of the window)
 
     def run(self):
         try:
@@ -431,6 +550,7 @@ class Engine(threading.Thread):
             return
 
         hider = Hider()
+        hider.unhide()  # give back a controller that a crashed run left hidden
         if self.cfg["hide"]:
             try:  # before the first scan: if a controller is already hidden we must be allowed to see it
                 hider.allow_self()
@@ -439,25 +559,26 @@ class Engine(threading.Thread):
         slots = {}     # SDL instance id -> Slot, one per physical controller being cleaned
         virtual = set()  # instance ids of our own virtual pads: never read those back
         pending = []   # expiry times of virtual pads created but not yet seen in a scan
-        keys = {}      # output slot (direction name or pair index) -> key name currently held down
+        known = set()  # instance ids in the previous scan: whatever was there before a virtual pad can't be it
+        keys = {}      # key name currently held down -> its scancode
         next_scan = 0
+        trouble = ""   # why a wanted controller could not be opened
 
         def release():
-            for d, name in keys.items():
-                if name:
-                    send_key(name, False)
-                    keys[d] = None
+            for name in list(keys):
+                send_key(keys.pop(name), False)
 
-        def open_slot(i, name, guid, cfg):
+        def open_slot(i, name, guid, cfg, alone):
             slot = Slot(controller.Controller(i), name)
             if cfg["output"] != "pad":
                 return slot
             try:
                 import vgamepad
                 slot.pad = vgamepad.VX360Gamepad()
-                pending.append(time.monotonic() + 3)
+                pending.append(time.monotonic() + 10)
             except Exception as e:  # driver missing: keep reading so binding still works
                 slot.error = f"No virtual pad (is ViGEmBus installed?): {e}"
+                slot.retry = True
                 return slot
 
             def on_rumble(client, target, large, small, led, user_data):
@@ -470,18 +591,28 @@ class Engine(threading.Thread):
             if cfg["hide"]:  # only once the virtual pad exists, or the game would have no pad at all
                 try:
                     vid, pid = guid_vid_pid(guid)
-                    real = device_instances(vid, pid) if vid else []
-                    if not real:
-                        raise LookupError
-                    hider.hide(real)
-                    slot.note = "real controller hidden from games"
-                except LookupError:
-                    slot.note = "could not identify the real controller, so it is NOT hidden"
-                except OSError:
-                    slot.note = "HidHide is not installed, so games still see the real controller"
+                    ours = {own_root(x.pad) for x in [slot, *slots.values()] if x.pad}
+                    real = device_instances(vid, pid, ours) if vid else []
+                    foreign = [d for d in real if virtual_root(d)]
+                    if foreign and not ours <= {virtual_root(d) for d in device_instances(0x045E, 0x028E)}:
+                        # can't tell which virtual pad is ours, and hiding that one would leave the game with none
+                        real, foreign = [d for d in real if d not in foreign], []
+                    if not alone:  # Windows ids can't tell twins apart, and the other player needs theirs
+                        slot.note = "identical controllers are connected, so they are NOT hidden; choose (all controllers)"
+                    elif not real:
+                        slot.note = "could not identify the real controller, so it is NOT hidden"
+                    else:
+                        slot.borrowed = foreign
+                        hider.hide(real)
+                        slot.note = ("HidHide is in inverse mode, so games may still see the real controller" if hider.inverse
+                                     else "the other program's virtual controller is hidden from games" if foreign
+                                     else "real controller hidden from games")
+                except OSError as e:
+                    slot.note, slot.retry = hide_problem(e), True
             return slot
 
         def describe():
+            self.problem = any(x.retry for x in slots.values())
             error = next((x.error for x in slots.values() if x.error), None)
             notes = sorted({x.note for x in slots.values() if x.note})
             self.status = error or ("Running on " + " + ".join(x.name for x in slots.values())
@@ -497,12 +628,11 @@ class Engine(threading.Thread):
                         release()
                         hider.unhide()
                         for slot in slots.values():
-                            slot.stop_rumble()
-                        slots.clear()  # dropping a Slot unplugs its virtual pad
-                        virtual.clear()
-                        pending.clear()
-                        self.view = ((), 0, 0)
+                            slot.close()
+                        slots.clear()
+                        # virtual and pending are kept: Windows may still list the old pads for a moment
                         self.device_views = {}
+                        self.problem = False
                         self.status = "Starting"
                         time.sleep(0.3)  # let Windows remove the virtual pads before we look again
                         next_scan = 0
@@ -512,98 +642,121 @@ class Engine(threading.Thread):
                         next_scan = time.monotonic() + (1 if slots else 0.3)
                         present = {}
                         for i in range(pygame.joystick.get_count()):
-                            if controller.is_controller(i):
-                                joy = pygame.joystick.Joystick(i)
-                                present[joy.get_instance_id()] = (i, controller.name_forindex(i) or f"Controller {i}", joy.get_guid())
+                            try:
+                                if controller.is_controller(i):
+                                    joy = pygame.joystick.Joystick(i)
+                                    present[joy.get_instance_id()] = (i, controller.name_forindex(i) or f"Controller {i}", joy.get_guid())
+                            except Exception:
+                                pass  # one broken device must not stop the others; tried again next scan
                         changed = False
                         for jid in [j for j, x in slots.items() if j not in present or not x.ctl.attached()]:
                             gone = slots.pop(jid)
-                            gone.stop_rumble()
-                            self.device_views.pop(gone.name, None)
+                            gone.close()
+                            hider.show(gone.borrowed)
                             changed = True
                             if not slots:
                                 self.status = f"Controller disconnected - waiting for {cfg['controller'].strip('*') or 'a controller'}"
-                                self.view = ((), 0, 0)
+                                self.device_views = {}
                         virtual &= set(present)
                         now = time.monotonic()
                         pending[:] = [t for t in pending if t > now]
                         want = cfg["controller"]
                         for jid, (i, name, guid) in present.items():
-                            if jid in slots or jid in virtual:
-                                continue
-                            if pending and guid_vid_pid(guid) in ((0x045E, 0x028E), (0, 0)):
+                            if (pending and jid not in known and jid not in slots and jid not in virtual
+                                    and guid_vid_pid(guid) in ((0x045E, 0x028E), (0, 0))):
                                 # shortcut: a real Xbox 360 pad plugged in during the seconds our own virtual pad
                                 # appears is taken for it and ignored; replug it, or track device paths if that bites
                                 virtual.add(jid)
                                 pending.pop()
+                        known = set(present)
+                        trouble = ""
+                        for jid, (i, name, guid) in present.items():
+                            if jid in slots or jid in virtual:
                                 continue
                             if len(slots) >= (MAX_PADS if want == ALL else 1) or (want not in ("", ALL) and name != want):
                                 continue
-                            slots[jid] = open_slot(i, name, guid, cfg)
-                            changed = True
+                            twins = sum(j not in virtual and guid_vid_pid(g) == guid_vid_pid(guid) for j, (_, _, g) in present.items())
+                            try:
+                                slots[jid] = open_slot(i, name, guid, cfg, twins == 1 or (want == ALL and twins <= MAX_PADS))
+                                changed = True
+                            except Exception as e:
+                                trouble = f"Error: could not open {name}: {e}"
                         self.names = sorted(x[1] for j, x in present.items() if j not in virtual)
                         if slots and changed:
                             describe()
                             self.kind = controller_kind(next(iter(slots.values())).name)
 
                     if not slots:
-                        if not self.status.startswith("Controller disconnected"):
+                        if trouble:
+                            self.status = trouble
+                        elif not self.status.startswith("Controller disconnected"):
                             self.status = f"Waiting for {cfg['controller'].strip('*') or 'a controller'}"
                         release()
                         time.sleep(0.05)
                         continue
 
-                    want_keys = {}
-                    for n, slot in enumerate(slots.values()):
+                    want_keys, views = set(), {}
+                    for jid, slot in slots.items():
                         x, y, duo = slot.read(cfg, self)
-                        if n == 0:
-                            self.view = (slot.raw, x, y)
-                        # Compute cleaned button list for the live display:
-                        # directional bind buttons are suppressed; pair buttons follow duo results.
-                        on = cfg["enabled"]
-                        bound_dirs = set(cfg["bind"].values()) if on else set()
-                        bound_pairs, emit_pairs = set(), set()
-                        if on:
-                            for c, v in zip(cfg["pairs"], duo):
-                                bound_pairs |= {c["a"], c["b"]}
-                                if v:
-                                    emit_pairs.add(c["a"] if v < 0 else c["b"])
-                        cleaned_btn = []
-                        for b, raw in enumerate(slot.btn):
-                            if b in bound_dirs:
-                                # directional: show cleaned direction result instead
-                                cleaned_btn.append(False)  # placeholder; directions shown via x,y
-                            elif b in bound_pairs:
-                                cleaned_btn.append(b in emit_pairs)
-                            else:
-                                cleaned_btn.append(bool(raw))
-                        slot_kind = controller_kind(slot.name)
-                        self.device_views[slot.name] = (list(slot.btn), cleaned_btn, duo, x, y, slot_kind)
+                        views[jid] = (slot.name, slot.kind) + live_state(cfg, slot.btn, x, y, duo)
                         if cfg["output"] == "keyboard":
                             # every controller drives the same keys: a key is down while any of them asks for it
-                            want_keys.update({d: cfg["keys"][d] for d, act in zip(DIRS, (y < 0, y > 0, x < 0, x > 0)) if act})
+                            want_keys.update(cfg["keys"][d] for d, act in zip(DIRS, (y < 0, y > 0, x < 0, x > 0)) if act)
                             if cfg["enabled"]:
-                                for i, (c, v) in enumerate(zip(cfg["pairs"], duo)):
-                                    k = c["key_a"] if v < 0 else c["key_b"] if v > 0 else ""
-                                    if k:
-                                        want_keys[i] = k
+                                want_keys.update(c["key_a"] if v < 0 else c["key_b"] for c, v in zip(cfg["pairs"], duo) if v)
                         elif slot.pad:
                             slot.send(cfg, x, y, duo)
-                    for k in set(keys) | set(want_keys):
-                        if keys.get(k) and keys[k] != want_keys.get(k):
-                            send_key(keys[k], False)  # released, lost its pair, or was rebound while held
-                            keys[k] = None
-                        if want_keys.get(k) and not keys.get(k):
-                            keys[k] = want_keys[k]
-                            send_key(keys[k], True)
+                    self.device_views = views
+                    want_keys.discard("")
+                    if self.muted:
+                        want_keys.clear()
+                    for name in [k for k in keys if k not in want_keys]:  # all releases first, so opposites never overlap
+                        send_key(keys.pop(name), False)
+                    for name in want_keys - set(keys):
+                        keys[name] = scancode(name)
+                        send_key(keys[name], True)
                     time.sleep(0.001)
                 except Exception as e:  # e.g. controller yanked mid-read: report, then reconnect
                     self.status = f"Error: {e}"
                     self.reload = True
+                    release()
                     time.sleep(1)
         finally:
-            release()  # never leave a key stuck down
-            hider.unhide()
+            try:
+                release()  # never leave a key stuck down
+            finally:
+                for slot in slots.values():
+                    slot.close()
+                hider.unhide()
+
+
+def live_state(cfg, btn, x, y, duo):
+    """What the live display shows: (buttons pressed, buttons that reach the game, directions pressed,
+    directions that reach the game). A button bound to a direction counts as sent while that direction is."""
+    on, keyboard = cfg["enabled"], cfg["output"] == "keyboard"
+    act = (y < 0, y > 0, x < 0, x > 0)
+    dpad = [bool(b) for b in btn[11:15]]
+    bound = {cfg["bind"][d]: act[i] for i, d in enumerate(DIRS)} if on else {}
+    for c, v in zip(cfg["pairs"], duo) if on else ():
+        bound[c["a"]] = v < 0 and bool(not keyboard or c["key_a"])
+        bound[c["b"]] = v > 0 and bool(not keyboard or c["key_b"])
+    sent = []
+    for b, now in enumerate(btn):
+        if keyboard:
+            sent.append(bound.get(b, False))  # nothing but the mapped keys is sent
+        else:  # a paddle, touchpad or misc button can't be sent unless it is bound to a direction
+            exists = b < len(XBITS) or b in (LT, RT) or b in cfg["bind"].values() and on
+            sent.append(bool(exists and bound.get(b, now)))
+    if keyboard or on:
+        raw_dirs = [bool(btn[cfg["bind"][d]]) for d in DIRS]
+        sent_dirs = list(act) if on else [False] * 4
+    else:
+        raw_dirs = sent_dirs = [False] * 4
+    if not keyboard:  # a d-pad that isn't bound to anything passes straight through
+        free = [now and 11 + i not in bound for i, now in enumerate(dpad)]
+        raw_dirs = [a or b for a, b in zip(raw_dirs, free)]
+        sent_dirs = [a or b for a, b in zip(sent_dirs, free)]
+    return tuple(bool(b) for b in btn), tuple(sent), tuple(raw_dirs), tuple(sent_dirs)
 
 
 class Slot:
@@ -612,6 +765,10 @@ class Slot:
     def __init__(self, ctl, name):
         self.ctl, self.name, self.pad, self.sent = ctl, name, None, None
         self.error = self.note = ""
+        self.retry = False  # the trouble may be gone after installing or closing something: Save tries again
+        self.kind = controller_kind(name)
+        self.borrowed = []  # hidden device ids that belong to another program's virtual pad
+        self.corner = CornerFilter()
         self.ax, self.ay, self.duos, self.seen = Pair(), Pair(), [], None
         self.prev = [1] * len(BUTTONS)  # buttons already held at connect are not new presses
         self.raw, self.btn, self.lt, self.rt = (), [], 0, 0
@@ -627,14 +784,19 @@ class Slot:
             if now and not self.prev[b]:
                 engine.pressed = b
         self.prev = self.btn = btn
-        if cfg is not self.seen:  # settings changed: fresh state for the button pairs
-            self.seen, self.duos = cfg, [Pair() for _ in cfg["pairs"]]
+        if cfg is not self.seen:  # settings changed: fresh state for new button pairs, held ones carry on
+            old = {(c["a"], c["b"]): p for c, p in zip(self.seen["pairs"], self.duos)} if self.seen else {}
+            self.seen, self.duos = cfg, [old.get((c["a"], c["b"])) or Pair() for c in cfg["pairs"]]
         bind = cfg["bind"]
         x = self.ax.update(cfg["mode"], bool(btn[bind["left"]]), bool(btn[bind["right"]]))
         y = self.ay.update(cfg["mode"], bool(btn[bind["up"]]), bool(btn[bind["down"]]), vertical=True)
         duo = [p.update(c["mode"], bool(btn[c["a"]]), bool(btn[c["b"]])) for p, c in zip(self.duos, cfg["pairs"])]
         if not cfg["enabled"]:
             x = y = 0
+        if cfg["enabled"] and cfg["corner"]:
+            x, y = self.corner.update(x, y, cfg["corner"] / 1000, time.perf_counter())
+        else:
+            self.corner = CornerFilter()
         self.raw = tuple(d for d in DIRS if btn[bind[d]])
         return x, y, duo
 
@@ -672,12 +834,15 @@ class Slot:
             except Exception:
                 pass  # controller has no rumble
 
-    def stop_rumble(self):
+    def close(self):
+        """Stop rumble and unplug the virtual pad. The pad must be dropped by hand: its rumble callback
+        refers back to this Slot, so letting go of the Slot alone would leave the pad plugged in."""
         if self.rumbling != (0, 0):
             try:
                 self.ctl.rumble(0, 0, 0)
             except Exception:
                 pass
+        self.pad = None
 
 
 # --- tray icon + settings window ---
@@ -759,10 +924,9 @@ LAYOUTS = {
                + _DPAD + ["Capture"] + _PADDLES + ["ZL", "ZR"],
                [("A", BADGE_FG), ("B", BADGE_FG), ("X", BADGE_FG), ("Y", BADGE_FG)],
                ["-", "H", "+", "LS", "RS", "L", "R", "C", "P1", "P2", "P3", "P4", "TP", "ZL", "ZR"]),
-    # Leverless / hitbox layout (Hori Fighting Stick Alpha and similar)
-    # SDL button ordering matches the standard GameController mapping.
+    # Leverless boards; face buttons numbered as in Tekken (X Y / A B = 1 2 / 3 4)
     "hitbox": ("Leverless", BUTTONS,
-               [("1", "#ff9800"), ("2", "#ff9800"), ("3", "#ff9800"), ("4", "#ff9800")],
+               [("3", "#ff9800"), ("4", "#ff9800"), ("1", "#ff9800"), ("2", "#ff9800")],
                ["BK", "G", "ST", "L3", "R3", "LB", "RB", "M", "P1", "P2", "P3", "P4", "TP", "LT", "RT"]),
 }
 
@@ -775,9 +939,19 @@ def controller_kind(name):
         return "playstation"
     if any(k in n for k in ("nintendo", "switch", "joy-con", "joycon", "pro controller")):
         return "switch"
-    if any(k in n for k in ("hori fighting stick", "hitbox", "leverless", "fighting commander", "mixbox")):
+    if any(k in n for k in ("hori fighting stick", "hitbox", "leverless", "mixbox")):
         return "hitbox"
     return "xbox"
+
+
+def short_label(kind, b):
+    """One to three characters naming button b, for the live display."""
+    _, _, face, short = LAYOUTS[kind]
+    if b < 4:
+        return {"cross": "\u2715", "circle": "\u25cb", "square": "\u25a1", "triangle": "\u25b3"}.get(face[b][0], face[b][0])
+    if 11 <= b <= 14:
+        return ARROW[DIRS[b - 11]]
+    return short[b - 4 if b < 11 else b - 8]
 
 
 def button_icon(kind, b, size=24):
@@ -885,14 +1059,16 @@ def main():
 
     # The window is rebuilt from scratch on a theme change; the engine and virtual pad keep running.
     pos = None
-    while True:
-        pos = settings_window(eng, icon, ui_q, show, pos)
-        if pos is None:
-            break
-        show = True
-    icon.stop()
-    eng.running = False
-    eng.join(1)
+    try:
+        while True:
+            pos = settings_window(eng, icon, ui_q, show, pos)
+            if pos is None:
+                break
+            show = True
+    finally:  # even if the window failed: release keys, unplug the virtual pad, un-hide the controller
+        icon.stop()
+        eng.running = False
+        eng.join(4)
 
 
 def tray_image(n=64):
@@ -917,7 +1093,6 @@ def settings_window(eng, icon, ui_q, show, pos):
     root.title("SOCD Cleaner")
     root.resizable(False, False)
     root.configure(bg=BG)
-    root.protocol("WM_DELETE_WINDOW", root.withdraw)
 
     st = ttk.Style(root)
     st.theme_use("clam")  # the only built-in theme that honours custom colours on Windows
@@ -954,36 +1129,11 @@ def settings_window(eng, icon, ui_q, show, pos):
 
     frm = ttk.Frame(root, padding=GAP * 2)
     frm.grid()
-    nb = ttk.Notebook(frm)
-    nb.grid(row=1, column=0, columnspan=2, sticky="nsew", pady=(GAP, 0))
-    tab1 = ttk.Frame(nb, padding=(GAP * 2, GAP, GAP * 2, GAP * 2))
-    tab2 = ttk.Frame(nb, padding=GAP * 2)
-    nb.add(tab1, text="Controller")
-    nb.add(tab2, text="Button pairs")
-
-    cfg = eng.cfg
-    bind = dict(cfg["bind"])
-    capturing = [None]
-
-    def key_of(names, shown):
-        return next(k for k, v in names.items() if v == shown)
-
-    def card(col, row, title, span=1):
-        box = ttk.Labelframe(tab1, text=title.upper())
-        box.grid(row=row, column=col, rowspan=span, sticky="new", pady=(GAP, 0), padx=(GAP * 2 if col else 0, 0))
-        box.columnconfigure(1, weight=1)
-        return box
-
-    def combo(parent, row, label, choices, current):
-        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=GAP // 2, padx=(0, GAP * 2))
-        var = tk.StringVar(value=choices[current])
-        box = ttk.Combobox(parent, textvariable=var, values=list(choices.values()), state="readonly", width=26)
-        box.grid(row=row, column=1, sticky="ew")
-        return var, box
+    frm.columnconfigure(0, weight=1)
 
     # header: name + at-a-glance state (dot and word, not colour alone)
     head = ttk.Frame(frm)
-    head.grid(row=0, column=0, columnspan=2, sticky="ew")
+    head.grid(row=0, column=0, sticky="ew")
     head.columnconfigure(0, weight=1)
     ttk.Label(head, text="SOCD CLEANER", style="Title.TLabel").grid(row=0, column=0, sticky="w")
     dot = tk.Canvas(head, width=12, height=12, bg=BG, highlightthickness=0)
@@ -992,360 +1142,145 @@ def settings_window(eng, icon, ui_q, show, pos):
     state = ttk.Label(head, text="STARTING", font=FONT_BOLD)
     state.grid(row=0, column=2)
 
-    class InputPad:
-        """3x3 fighting-game notation grid: eight arrows around a neutral dot. Lit cells are
-        filled, unlit ones are outlines, so state never depends on colour alone."""
+    nb = ttk.Notebook(frm)
+    nb.grid(row=1, column=0, sticky="nsew", pady=(GAP, 0))
+    play, buttons, options = (ttk.Frame(nb, padding=(GAP * 2, GAP, GAP * 2, GAP * 2)) for _ in range(3))
+    for tab, text in ((play, "Play"), (buttons, "Buttons"), (options, "Options")):
+        tab.columnconfigure(0, weight=1)
+        nb.add(tab, text=text)
 
-        def __init__(self, parent, colour, cell=30):
-            self.colour, self.lit = colour, None
-            self.c = tk.Canvas(parent, width=cell * 3, height=cell * 3, bg=BG, highlightthickness=0)
-            self.items = {}
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    cx, cy = (dx + 1.5) * cell, (dy + 1.5) * cell
-                    if dx or dy:
-                        item = self.c.create_polygon(arrow_points(cx, cy, dx, dy, cell * 0.8), fill=OFF, outline=BORDER)
-                    else:
-                        item = self.c.create_oval(cx - 6, cy - 6, cx + 6, cy + 6, fill=OFF, outline=BORDER)
-                    self.items[(dx, dy)] = item
+    cfg = eng.cfg
+    bind = dict(cfg["bind"])   # direction name or (pair id, side) -> controller button
+    capturing = [None]
 
-        def show(self, cells):
-            if cells != self.lit:  # redraw only on change
-                self.lit = cells
-                for k, item in self.items.items():
-                    on = k in cells
-                    self.c.itemconfigure(item, fill=self.colour if on else OFF, outline=self.colour if on else BORDER)
+    def key_of(names, shown):
+        return next(k for k, v in names.items() if v == shown)
 
-    # ---------------------------------------------------------------------------
-    # FullInputDisplay: per-controller live button viewer
+    def card(tab, row, title):
+        box = ttk.Labelframe(tab, text=title.upper())
+        box.grid(row=row, column=0, sticky="new", pady=(GAP, 0))
+        box.columnconfigure(1, weight=1)
+        return box
 
-    class FullInputDisplay:
-        """Renders all controller buttons with raw (pressed) and cleaned (sent-to-game) states.
-        Uses a hitbox board layout for leverless controllers, a compact grid for others."""
+    def combo(parent, row, label, choices, current):
+        name = ttk.Label(parent, text=label)
+        name.grid(row=row, column=0, sticky="w", pady=GAP // 2, padx=(0, GAP * 2))
+        var = tk.StringVar(value=choices[current])
+        box = ttk.Combobox(parent, textvariable=var, values=list(choices.values()), state="readonly", width=30)
+        box.grid(row=row, column=1, sticky="ew")
+        box.bind("<<ComboboxSelected>>", lambda e: apply())
+        return var, box, name
 
-        def __init__(self, parent, kind):
-            self.kind = kind
-            self.parent = parent
-            self.frame = ttk.Frame(parent)
-            self._last = None
-            self._items_raw = {}   # btn_index -> canvas oval item id (raw layer)
-            self._items_cln = {}   # btn_index -> canvas oval item id (cleaned layer)
-            self._labels = {}      # btn_index -> label text
-            self._canvas = None
-            self._build(kind)
-
-        def _build(self, kind):
-            """Create the canvas and button shapes for the given controller kind."""
-            for w in self.frame.winfo_children():
-                w.destroy()
-            self._items_raw.clear()
-            self._items_cln.clear()
-            self._labels.clear()
-            self._last = None
-
-            is_hitbox = (kind == "hitbox")
-            _, btn_names, face_glyphs, short_labels = LAYOUTS[kind]
-
-            if is_hitbox:
-                self._build_hitbox(btn_names, face_glyphs, short_labels)
-            else:
-                self._build_grid(btn_names, face_glyphs, short_labels)
-
-        def _btn_label(self, b, btn_names, short_labels):
-            """Short display label for button index b."""
-            if b < len(btn_names):
-                name = btn_names[b]
-                if b < 4:
-                    return name[0] if isinstance(name, str) else str(name)
-                if 11 <= b <= 14:
-                    return ["U", "D", "L", "R"][b - 11]
-                # short label for non-face/non-dpad
-                idx = (b - 4) if b < 11 else (b - 8)
-                if 0 <= idx < len(short_labels):
-                    return short_labels[idx]
-            return str(b)
-
-        def _build_hitbox(self, btn_names, face_glyphs, short_labels):
-            """Hitbox-style board: circles in physical leverless positions."""
-            cell = 44   # px per grid cell
-            pad = 6     # padding around button circle
-            r = (cell - pad * 2) // 2  # circle radius
-            cols = 9
-            rows = 4
-            w = cols * cell
-            h = rows * cell
-            cvs = tk.Canvas(self.frame, width=w, height=h, bg=BG, highlightthickness=0)
-            cvs.grid(row=0, column=0, columnspan=2)
-            self._canvas = cvs
-
-            # Section labels
-            cvs.create_text(2, 2, anchor="nw", text="RAW", fill=MUTED, font=FONT_SMALL)
-
-            for b, (col, row) in HITBOX_POS.items():
-                cx = col * cell + cell // 2
-                cy = row * cell + cell // 2
-                lbl = self._btn_label(b, btn_names, short_labels)
-                # Direction buttons are larger
-                if 11 <= b <= 14:
-                    br = r + 4
-                else:
-                    br = r
-                raw_item = cvs.create_oval(cx - br, cy - br, cx + br, cy + br,
-                                           fill=OFF, outline=BORDER, width=2)
-                # cleaned = inner smaller ring drawn on top
-                cln_item = cvs.create_oval(cx - br + 4, cy - br + 4, cx + br - 4, cy + br - 4,
-                                           fill="", outline="", width=0)
-                lbl_item = cvs.create_text(cx, cy, text=lbl, fill=DIM, font=FONT_SMALL)
-                self._items_raw[b] = (raw_item, lbl_item, cx, cy, br)
-                self._items_cln[b] = cln_item
-
-            # Legend row at bottom
-            leg = ttk.Frame(self.frame)
-            leg.grid(row=1, column=0, sticky="w", pady=(GAP // 2, 0))
-            dot_r = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
-            dot_r.create_oval(1, 1, 13, 13, fill=AMBER, outline="")
-            dot_r.grid(row=0, column=0, padx=(0, 4))
-            ttk.Label(leg, text="Pressed (raw)", style="Muted.TLabel").grid(row=0, column=1, padx=(0, GAP * 2))
-            dot_c = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
-            dot_c.create_oval(1, 1, 13, 13, fill=ACCENT, outline="")
-            dot_c.grid(row=0, column=2, padx=(0, 4))
-            ttk.Label(leg, text="Sent to game (cleaned)", style="Muted.TLabel").grid(row=0, column=3)
-
-        def _build_grid(self, btn_names, face_glyphs, short_labels):
-            """Compact 2-row grid: directions on left, all other buttons in a grid."""
-            cell = 36
-            pad = 4
-            r = (cell - pad * 2) // 2
-            # Direction compass on the left
-            dirs_frame = ttk.Frame(self.frame)
-            dirs_frame.grid(row=0, column=0, padx=(0, GAP * 2))
-            ttk.Label(dirs_frame, text="DIRS", style="Muted.TLabel").grid(row=0, column=0, columnspan=3)
-
-            VEC = {11: (0, -1), 12: (0, 1), 13: (-1, 0), 14: (1, 0)}
-            dir_cvs = tk.Canvas(dirs_frame, width=cell * 3, height=cell * 3, bg=BG, highlightthickness=0)
-            dir_cvs.grid(row=1, column=0)
-            self._canvas = dir_cvs
-
-            dir_labels = {11: "U", 12: "D", 13: "L", 14: "R"}
-            for b, (dx, dy) in VEC.items():
-                cx = (dx + 1.5) * cell
-                cy = (dy + 1.5) * cell
-                raw_item = dir_cvs.create_polygon(
-                    arrow_points(cx, cy, dx, dy, cell * 0.8), fill=OFF, outline=BORDER)
-                cln_item = dir_cvs.create_polygon(
-                    arrow_points(cx, cy, dx, dy, cell * 0.4), fill="", outline="")
-                self._items_raw[b] = (raw_item, None, cx, cy, cell * 0.8)
-                self._items_cln[b] = cln_item
-            # neutral dot
-            dir_cvs.create_oval(cell * 1.5 - 5, cell * 1.5 - 5,
-                                 cell * 1.5 + 5, cell * 1.5 + 5, fill=OFF, outline=BORDER)
-
-            # All other buttons in a grid
-            others_frame = ttk.Frame(self.frame)
-            others_frame.grid(row=0, column=1)
-            ttk.Label(others_frame, text="BUTTONS", style="Muted.TLabel").grid(
-                row=0, column=0, columnspan=4, sticky="w")
-            other_btns = [b for b in range(len(BUTTONS)) if b not in VEC]
-            cols = 5
-            btn_cvs = tk.Canvas(others_frame, width=cols * cell, height=math.ceil(len(other_btns) / cols) * cell,
-                                bg=BG, highlightthickness=0)
-            btn_cvs.grid(row=1, column=0)
-            for gi, b in enumerate(other_btns):
-                col = gi % cols
-                row = gi // cols
-                cx = col * cell + cell // 2
-                cy = row * cell + cell // 2
-                lbl = self._btn_label(b, btn_names, short_labels)
-                raw_item = btn_cvs.create_oval(cx - r, cy - r, cx + r, cy + r,
-                                               fill=OFF, outline=BORDER, width=2)
-                cln_item = btn_cvs.create_oval(cx - r + 3, cy - r + 3, cx + r - 3, cy + r - 3,
-                                               fill="", outline="", width=0)
-                lbl_item = btn_cvs.create_text(cx, cy, text=lbl, fill=DIM, font=FONT_SMALL)
-                self._items_raw[b] = (raw_item, lbl_item, cx, cy, r)
-                self._items_cln[b] = cln_item
-
-            # Legend
-            leg = ttk.Frame(self.frame)
-            leg.grid(row=1, column=0, columnspan=2, sticky="w", pady=(GAP // 2, 0))
-            dot_r = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
-            dot_r.create_oval(1, 1, 13, 13, fill=AMBER, outline="")
-            dot_r.grid(row=0, column=0, padx=(0, 4))
-            ttk.Label(leg, text="Pressed (raw)", style="Muted.TLabel").grid(row=0, column=1, padx=(0, GAP * 2))
-            dot_c = tk.Canvas(leg, width=14, height=14, bg=BG, highlightthickness=0)
-            dot_c.create_oval(1, 1, 13, 13, fill=ACCENT, outline="")
-            dot_c.grid(row=0, column=2, padx=(0, 4))
-            ttk.Label(leg, text="Sent to game (cleaned)", style="Muted.TLabel").grid(row=0, column=3)
-
-        def update(self, raw_btn, cleaned_btn, cfg, x, y):
-            """Refresh all button visual states. Called every poll tick."""
-            bound_dirs = set(cfg["bind"].values()) if cfg["enabled"] else set()
-            bound_pairs = {c["a"] for c in cfg["pairs"]} | {c["b"] for c in cfg["pairs"]} if cfg["enabled"] else set()
-
-            state = []
-            for b in range(len(raw_btn)):
-                raw = bool(raw_btn[b]) if b < len(raw_btn) else False
-                cln = bool(cleaned_btn[b]) if b < len(cleaned_btn) else False
-                # For direction buttons, translate x,y cleaned output
-                bind = cfg["bind"]
-                if cfg["enabled"]:
-                    if b == bind["up"]:    cln = y < 0
-                    elif b == bind["down"]:  cln = y > 0
-                    elif b == bind["left"]:  cln = x < 0
-                    elif b == bind["right"]: cln = x > 0
-                state.append((raw, cln))
-
-            if state == self._last:
-                return
-            self._last = state
-
-            is_hitbox = (self.kind == "hitbox")
-            cvs = self._canvas
-            VEC = {11: (0, -1), 12: (0, 1), 13: (-1, 0), 14: (1, 0)}
-
-            for b, (raw, cln) in enumerate(state):
-                if b not in self._items_raw:
-                    continue
-                raw_tuple = self._items_raw[b]
-                raw_item = raw_tuple[0]
-                lbl_item = raw_tuple[1]
-                cln_item = self._items_cln.get(b)
-
-                # Colour logic:
-                # raw=on, cln=on  -> ACCENT fill (button active and passes through)
-                # raw=on, cln=off -> AMBER fill + "blocked" inner fill BORDER (pressed but cleaned away)
-                # raw=off, cln=on -> ACCENT fill (should be rare — pair emit)
-                # raw=off,cln=off -> OFF
-                if is_hitbox or b not in VEC:
-                    if raw and cln:
-                        fill, outline = ACCENT, ACCENT
-                        inner_fill, inner_outline = "", ""
-                        lbl_color = ON_ACCENT if cln else DIM
-                    elif raw and not cln:
-                        fill, outline = AMBER, AMBER
-                        inner_fill, inner_outline = BORDER, BORDER
-                        lbl_color = FG
-                    elif not raw and cln:
-                        fill, outline = ACCENT, ACCENT
-                        inner_fill, inner_outline = "", ""
-                        lbl_color = ON_ACCENT
-                    else:
-                        fill, outline = OFF, BORDER
-                        inner_fill, inner_outline = "", ""
-                        lbl_color = DIM
-                    cvs.itemconfigure(raw_item, fill=fill, outline=outline)
-                    if cln_item:
-                        cvs.itemconfigure(cln_item, fill=inner_fill, outline=inner_outline)
-                    if lbl_item:
-                        cvs.itemconfigure(lbl_item, fill=lbl_color)
-                else:
-                    # Direction arrows for non-hitbox layout
-                    if raw and cln:
-                        cvs.itemconfigure(raw_item, fill=ACCENT, outline=ACCENT)
-                        if cln_item: cvs.itemconfigure(cln_item, fill="", outline="")
-                    elif raw and not cln:
-                        cvs.itemconfigure(raw_item, fill=AMBER, outline=AMBER)
-                        if cln_item: cvs.itemconfigure(cln_item, fill=BORDER, outline=BORDER)
-                    elif not raw and cln:
-                        cvs.itemconfigure(raw_item, fill=ACCENT, outline=ACCENT)
-                        if cln_item: cvs.itemconfigure(cln_item, fill="", outline="")
-                    else:
-                        cvs.itemconfigure(raw_item, fill=OFF, outline=BORDER)
-                        if cln_item: cvs.itemconfigure(cln_item, fill="", outline="")
-
-    # Per-device live input section (replaces old single live input card)
-    # dict: device_name -> {'frame': ttk.Labelframe, 'display': FullInputDisplay, 'kind': str}
-    live_devices = {}
-    live_outer = ttk.Frame(tab1)
-    live_outer.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(GAP, 0))
-    live_outer.columnconfigure(0, weight=1)
-    # Device sub-notebook (shown when >1 device, hidden when 0 or 1)
-    live_nb = ttk.Notebook(live_outer)
-    live_single = ttk.Labelframe(live_outer, text="LIVE INPUT")
-    live_single_display = [None]  # holds the FullInputDisplay when in single-device mode
-
-    def _get_or_create_device_tab(name, kind):
-        """Return the FullInputDisplay for this device, creating its tab/card if needed."""
-        if name in live_devices:
-            d = live_devices[name]
-            if d['kind'] != kind:  # controller family changed (rare): rebuild
-                d['display']._build(kind)
-                d['kind'] = kind
-            return d['display']
-        # Create new entry
-        frame = ttk.Frame(live_nb, padding=(GAP, GAP // 2, GAP, GAP))
-        display = FullInputDisplay(frame, kind)
-        display.frame.pack(fill="both", expand=True)
-        live_nb.add(frame, text=name)
-        live_devices[name] = {'frame': frame, 'display': display, 'kind': kind}
-        return display
-
-    def _sync_live_tabs(views):
-        """Add/remove device tabs to match currently connected devices."""
-        # Remove tabs for devices no longer connected
-        for gone in [n for n in list(live_devices) if n not in views]:
-            rec = live_devices.pop(gone)
-            try:
-                idx = live_nb.index(rec['frame'])
-                live_nb.forget(idx)
-            except Exception:
-                pass
-        # Add/update tabs for all present devices
-        for name, (raw_btn, cleaned_btn, duo, x, y, kind) in views.items():
-            disp = _get_or_create_device_tab(name, kind)
-            disp.update(raw_btn, cleaned_btn, cfg, x, y)
-        # Switch between flat (1 device) and notebook (multiple devices) layout
-        count = len(views)
-        if count == 0:
-            live_nb.grid_remove()
-            live_single.grid_remove()
-        elif count == 1:
-            live_nb.grid_remove()
-            # Show in flat labelframe
-            name, (raw_btn, cleaned_btn, duo, x, y, kind) = next(iter(views.items()))
-            if live_single_display[0] is None or live_single_display[0].kind != kind:
-                for w in live_single.winfo_children():
-                    w.destroy()
-                disp = FullInputDisplay(live_single, kind)
-                disp.frame.pack(fill="both", padx=GAP, pady=(0, GAP // 2))
-                live_single_display[0] = disp
-                live_single.configure(text=f"LIVE INPUT — {name}")
-            live_single_display[0].update(raw_btn, cleaned_btn, cfg, x, y)
-            live_single.grid(row=0, column=0, sticky="ew")
-        else:
-            live_single.grid_remove()
-            live_nb.grid(row=0, column=0, sticky="ew")
-
-    clean_card = card(0, 2, "Cleaning")
-    mode_var, _ = combo(clean_card, 0, "SOCD mode", MODES, cfg["mode"])
-    on_var = tk.BooleanVar(value=cfg["enabled"])
+    root.unbind_class("TCombobox", "<MouseWheel>")  # changes apply at once, so scrolling past a box must not make one
     box_off, box_on = (tk.PhotoImage(data=_png(check_icon(v))) for v in (False, True))
 
     def check(parent, row, text, var):
         box = tk.Checkbutton(parent, text=" " + text, variable=var, image=box_off, selectimage=box_on,
                              compound="left", indicatoron=False, bd=0, relief="flat", offrelief="flat", font=FONT,
                              bg=BG, fg=FG, selectcolor=BG, activebackground=BG, activeforeground=FG,
-                             disabledforeground=DIM, highlightthickness=1, highlightbackground=BG, highlightcolor=AMBER)
+                             disabledforeground=DIM, highlightthickness=1, highlightbackground=BG, highlightcolor=AMBER,
+                             command=lambda: apply())
         box.grid(row=row, column=0, columnspan=2, sticky="w", pady=(GAP // 2, 0))
         return box
 
-    check(clean_card, 1, "Cleaning enabled", on_var)
+    # --- Play tab: what is pressed, what the game gets, and the rule ---
 
-    look = card(0, 3, "Appearance")
-    theme_var, theme_box = combo(look, 0, "Theme", {t: t for t in THEMES}, cfg["theme"])
-    theme_box.configure(height=12)
-    theme_box.bind("<<ComboboxSelected>>", lambda e: save())  # themes apply as soon as they are picked
+    class LiveDisplay:
+        """Every button of one controller. Filled = it reaches the game; ringed = pressed but cleaned away."""
 
-    dev = card(1, 1, "Device")
-    ANY, EVERY = "(first one found)", "(all controllers)"
-    ttk.Label(dev, text="Controller").grid(row=0, column=0, sticky="w", pady=GAP // 2, padx=(0, GAP * 2))
-    ctl_var = tk.StringVar(value={"": ANY, ALL: EVERY}.get(cfg["controller"], cfg["controller"]))
-    ctl_box = ttk.Combobox(dev, textvariable=ctl_var, state="readonly", width=26)
-    ctl_box.configure(postcommand=lambda: ctl_box.configure(values=[ANY, EVERY] + sorted(set(eng.names))))
-    ctl_box.grid(row=0, column=1, sticky="ew")
-    out_var, out_box = combo(dev, 1, "Output", OUTPUTS, cfg["output"])
-    tgt_var, tgt_box = combo(dev, 2, "Pad directions go to", TARGETS, cfg["pad_target"])
-    hide_var = tk.BooleanVar(value=cfg["hide"])
-    hide_box = check(dev, 3, "Hide the real controller from games", hide_var)
+        def __init__(self, parent, kind):
+            self.last, self.items = None, {}  # button index or direction name -> (canvas, shape, inner shape, label)
+            if kind == "hitbox":
+                board = self.canvas(parent, 9, 4, 36, 0)
+                for b, (col, row) in HITBOX_POS.items():
+                    self.button(board, kind, b, col, row, 36)
+                return
+            arrows = self.canvas(parent, 3, 4, 36, 0)
+            for d, (dx, dy) in VEC.items():
+                at = ((dx + 1.5) * 36, (dy + 2) * 36, dx, dy)
+                self.items[d] = (arrows, arrows.create_polygon(arrow_points(*at, 29), fill=OFF, outline=BORDER),
+                                 arrows.create_polygon(arrow_points(*at, 14), fill="", outline=""), None)
+            board = self.canvas(parent, 5, 4, 36, 1)
+            for n, b in enumerate(b for b in range(len(BUTTONS)) if not 11 <= b <= 14):
+                self.button(board, kind, b, n % 5, n // 5, 36)
+
+        def canvas(self, parent, cols, rows, cell, column):
+            c = tk.Canvas(parent, width=cols * cell, height=rows * cell, bg=BG, highlightthickness=0)
+            c.grid(row=0, column=column, padx=(0, GAP * 2))
+            return c
+
+        def button(self, c, kind, b, col, row, cell):
+            x, y, r = (col + 0.5) * cell, (row + 0.5) * cell, cell / 2 - 4
+            self.items[b] = (c, c.create_oval(x - r, y - r, x + r, y + r, fill=OFF, outline=BORDER, width=2),
+                             c.create_oval(x - r + 4, y - r + 4, x + r - 4, y + r - 4, fill="", outline=""),
+                             c.create_text(x, y, text=short_label(kind, b), fill=MUTED, font=FONT_SMALL))
+
+        def show(self, raw, sent, raw_dirs, sent_dirs):
+            now = dict(enumerate(zip(raw, sent)))
+            now.update(zip(DIRS, zip(raw_dirs, sent_dirs)))
+            if now == self.last:  # redraw only on change
+                return
+            self.last = now
+            for k, (c, shape, inner, label) in self.items.items():
+                pressed, through = now[k]
+                colour = ACCENT if through else AMBER if pressed else None
+                c.itemconfigure(shape, fill=colour or OFF, outline=colour or BORDER)
+                c.itemconfigure(inner, fill=BG if pressed and not through else "")
+                if label:
+                    c.itemconfigure(label, fill=ON_ACCENT if through else FG if pressed else MUTED)
+
+    VEC = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
+    live_area = ttk.Frame(play)
+    live_area.grid(row=0, column=0, sticky="ew")
+    live_area.columnconfigure(0, weight=1)
+    live, live_shape = {}, [None]  # SDL instance id -> LiveDisplay; which controllers they were built for
+
+    def show_live(views):
+        shape = [(j, v[0], v[1]) for j, v in views.items()]
+        if shape != live_shape[0]:  # a controller came or went
+            live_shape[0] = None
+            live.clear()
+            for widget in live_area.winfo_children():
+                widget.destroy()
+            one = len(shape) == 1
+            box = ttk.Labelframe(live_area, text="LIVE INPUT" + (f" - {shape[0][1][:40]}" if one else ""))
+            box.grid(row=0, column=0, sticky="ew", pady=(GAP, 0))
+            pages = ttk.Notebook(box) if len(shape) > 1 else None
+            if pages:
+                pages.grid(row=0, column=0)
+            for n, (j, name, family) in enumerate(shape):
+                page = ttk.Frame(pages or box, padding=GAP // 2)
+                if pages:
+                    pages.add(page, text=f"{n + 1}: {name[:12]}")
+                else:
+                    page.grid(row=0, column=0)
+                live[j] = LiveDisplay(page, family)
+            if shape:
+                key = ttk.Frame(box)
+                key.grid(row=1, column=0, sticky="w")
+                for n, (colour, text) in enumerate(((ACCENT, "Sent to game"), (AMBER, "Pressed, but cleaned away"))):
+                    spot = tk.Canvas(key, width=14, height=14, bg=BG, highlightthickness=0)
+                    spot.create_oval(1, 1, 13, 13, fill=colour, outline="")
+                    if n:
+                        spot.create_oval(4, 4, 10, 10, fill=BG, outline="")
+                    spot.grid(row=0, column=n * 2, padx=(0, GAP // 2))
+                    ttk.Label(key, text=text, style="Muted.TLabel").grid(row=0, column=n * 2 + 1, padx=(0, GAP * 2))
+            else:
+                ttk.Label(box, text="Plug in a controller. It is picked up by itself.").grid(row=0, column=0, sticky="w")
+            live_shape[0] = shape
+        for j, v in views.items():
+            live[j].show(*v[2:])
+
+    rule = card(play, 1, "Direction cleaning")
+    mode_var, _, _ = combo(rule, 0, "Opposites", MODES, cfg["mode"])
+    rule_help = ttk.Label(rule, style="Muted.TLabel")
+    rule_help.grid(row=1, column=0, columnspan=2, sticky="w")
+    on_var = tk.BooleanVar(value=cfg["enabled"])
+    corner_var, _, _ = combo(rule, 2, "Corner filter", CORNERS, cfg["corner"])
+    ttk.Label(rule, text="Removes a stray direction just before or after a corner. Single directions\n"
+              "arrive that much later. Very fast quarter circles may need it lighter or off.",
+              style="Muted.TLabel").grid(row=3, column=0, columnspan=2, sticky="w")
+    check(rule, 4, "Cleaning enabled", on_var)
 
     def install():
         from tkinter import messagebox
@@ -1354,32 +1289,38 @@ def settings_window(eng, icon, ui_q, show, pos):
                                                   "the virtual pad needs.\n\nWindows will ask for administrator permission "
                                                   "for each one. HidHide needs a restart of Windows afterwards.", parent=root):
             return
-        drv_btn.configure(state="disabled", text="Installing...")
+        eng.installing = True
+        refresh_drivers()
 
         def work():  # installers block until finished, so keep them off the UI thread
-            left = install_drivers(need)
-            ui_q.put(("drivers", left))
+            try:
+                install_drivers(need)
+            finally:
+                eng.installing = False
+                ui_q.put(("drivers", None))
         threading.Thread(target=work, daemon=True).start()
 
-    drv_btn = ttk.Button(dev, command=install)
+    drv_btn = ttk.Button(play, style="Accent.TButton", command=install)
+    retry_btn = ttk.Button(play, text="Try again", command=lambda: setattr(eng, "reload", True))
 
-    def refresh_drivers(note=False):
+    def refresh_drivers():
         missing = missing_drivers()
-        if missing and all(driver_installer(d) for d in missing):
+        if eng.installing:
+            drv_btn.configure(state="disabled", text="Installing...")
+        elif missing and all(driver_installer(d) for d in missing) and eng.cfg["output"] == "pad":
             drv_btn.configure(state="normal", text="Install missing drivers: " + ", ".join(missing))
-            drv_btn.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(GAP, 0))
         else:
             drv_btn.grid_remove()
-        if note:
-            say("Still missing: " + ", ".join(missing) + "." if missing else
-                "Drivers installed. Restart Windows if hiding does not work yet.", ok=not missing)
-            eng.reload = True
+            return missing
+        drv_btn.grid(row=2, column=0, sticky="ew", pady=(GAP, 0))
+        return missing
 
-    binds = card(1, 2, "Directions", span=2)
-    ttk.Label(binds, text="Controller button", style="Muted.TLabel").grid(row=0, column=1)
-    ttk.Label(binds, text="Keyboard key", style="Muted.TLabel").grid(row=0, column=2)
-    bind_btns, key_vars, key_entries = {}, {}, []
+    # --- Buttons tab: which buttons are the directions, and pairs of other buttons ---
 
+    binds = card(buttons, 0, "Directions")
+    ttk.Label(binds, text="To change one, click it and press the button on the controller. Esc cancels.",
+              style="Muted.TLabel").grid(row=0, column=0, columnspan=3, sticky="w")
+    bind_btns, key_vars, key_widgets = {}, {}, []  # key_widgets: only shown with keyboard output
     icons, kind = {}, [eng.kind]
 
     def label_bind(d):
@@ -1398,161 +1339,214 @@ def settings_window(eng, icon, ui_q, show, pos):
         capturing[0] = d
         eng.pressed = None
         bind_btns[d].configure(text="Press a button...", image="")
+        root.focus_set()  # so a key press can't click the button again
 
     root.bind("<Escape>", stop_capture)
-    VEC = {"up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0)}
 
+    def key_field(parent, value):
+        var = tk.StringVar(value=value)
+        var.trace_add("write", lambda *_: apply_soon())
+        return var, ttk.Entry(parent, textvariable=var, width=8, justify="center")
+
+    key_head = ttk.Label(binds, text="Keyboard key", style="Muted.TLabel")
+    key_head.grid(row=1, column=2)
+    key_widgets.append(key_head)
     for i, d in enumerate(DIRS):
         name = ttk.Frame(binds)
-        name.grid(row=1 + i, column=0, sticky="w", pady=GAP // 2, padx=(0, GAP * 2))
+        name.grid(row=2 + i, column=0, sticky="w", pady=GAP // 2, padx=(0, GAP * 2))
         ico = tk.Canvas(name, width=22, height=22, bg=BG, highlightthickness=0)
         ico.create_polygon(arrow_points(11, 11, *VEC[d], 20), fill=FG, outline="")
         ico.grid(row=0, column=0, padx=(0, GAP))
         ttk.Label(name, text=d.capitalize()).grid(row=0, column=1)
         bind_btns[d] = ttk.Button(binds, width=18, command=lambda d=d: start_capture(d))
-        bind_btns[d].grid(row=1 + i, column=1, sticky="ew", padx=(0, GAP), pady=GAP // 4)
+        bind_btns[d].grid(row=2 + i, column=1, sticky="ew", padx=(0, GAP), pady=GAP // 4)
         label_bind(d)
-        key_vars[d] = tk.StringVar(value=cfg["keys"][d])
-        key_entries.append(ttk.Entry(binds, textvariable=key_vars[d], width=8, justify="center"))
-        key_entries[-1].grid(row=1 + i, column=2)
-    ttk.Label(binds, text="Click a button, then press it on the controller. Esc cancels.",
-              style="Muted.TLabel").grid(row=5, column=0, columnspan=3, sticky="w", pady=(GAP // 2, 0))
+        key_vars[d], entry = key_field(binds, cfg["keys"][d])
+        entry.grid(row=2 + i, column=2)
+        key_widgets.append(entry)
 
-    def grey_out(*_):  # only the options that apply to the chosen output stay editable
-        pad_mode = key_of(OUTPUTS, out_var.get()) == "pad"
-        tgt_box.configure(state="readonly" if pad_mode else "disabled")
-        hide_box.configure(state="normal" if pad_mode else "disabled")
-        for e in key_entries:
-            e.configure(state="disabled" if pad_mode else "normal")
-
-    out_var.trace_add("write", grey_out)
-    grey_out()
-
-    # button pairs: any two buttons, one rule (hitboxer-style mappings)
-    duo_card = ttk.Frame(tab2)
-    duo_card.grid(row=0, column=0, sticky="nw")
-    ttk.Label(duo_card, text="Pick any two buttons and a rule for when both are held - face buttons, shoulders, "
-              "triggers, anything. Keys are only used with keyboard output and may be left empty.",
-              style="Muted.TLabel", wraplength=690, justify="left").grid(row=0, column=0, sticky="w")
+    duo_card = card(buttons, 1, "Button pairs (optional)")
+    ttk.Label(duo_card, text="Apply a rule to any two other buttons, for when both are held.",
+              style="Muted.TLabel").grid(row=0, column=0, columnspan=2, sticky="w")
     duo_grid = ttk.Frame(duo_card)
-    duo_grid.grid(row=1, column=0, sticky="w", pady=(GAP // 2, 0))
-    heads = [ttk.Label(duo_grid, text=t, style="Muted.TLabel") for t in ("Button 1", "", "Button 2", "Rule", "Key 1", "Key 2")]
-    for col, h in enumerate(heads):
-        h.grid(row=0, column=col, sticky="w")
+    duo_grid.grid(row=1, column=0, columnspan=2, sticky="w")
     pair_rows, next_id = [], [0]
 
     def refresh_pairs():
-        for h in heads:
-            h.grid() if pair_rows else h.grid_remove()
-        nb.tab(tab2, text=f"Button pairs ({len(pair_rows)})" if pair_rows else "Button pairs")
-        add_btn.configure(state="normal" if len(pair_rows) < MAX_PAIRS else "disabled",
-                          text="+ Add pair" if len(pair_rows) < MAX_PAIRS else f"Maximum of {MAX_PAIRS} pairs")
-        grey_out()
+        full = len(pair_rows) >= MAX_PAIRS
+        add_btn.configure(state="disabled" if full else "normal", text=f"Maximum of {MAX_PAIRS} pairs" if full else "+ Add pair")
 
     def add_pair(p=None):
-        if len(pair_rows) >= MAX_PAIRS:
-            return
-        if p is None:  # new pair starts on the first two buttons nothing else uses
+        new = p is None
+        if new:  # starts on the first two buttons nothing else uses
             free = [v for v in range(len(BUTTONS)) if v not in bind.values()]
             p = {"a": free[0], "b": free[1], "mode": "last", "key_a": "", "key_b": ""}
         pid = next_id[0]
         next_id[0] += 1
-        rec = {"id": pid, "mode": tk.StringVar(value=PAIR_MODES[p["mode"]]), "widgets": [], "entries": [],
-               "key_a": tk.StringVar(value=p["key_a"]), "key_b": tk.StringVar(value=p["key_b"])}
+        rec = {"id": pid, "mode": tk.StringVar(value=PAIR_MODES[p["mode"]]), "widgets": [], "entries": []}
 
-        def put(widget, col, **kw):
-            widget.grid(row=pid + 1, column=col, padx=(0, GAP), pady=GAP // 4, **kw)
+        def put(widget, col):
+            widget.grid(row=pid, column=col, padx=(0, GAP), pady=GAP // 4)
             rec["widgets"].append(widget)
             return widget
 
         for col, side in ((0, "a"), (2, "b")):
             slot = (pid, side)
             bind[slot] = p[side]
-            bind_btns[slot] = put(ttk.Button(duo_grid, width=16, command=lambda s=slot: start_capture(s)), col)
+            bind_btns[slot] = put(ttk.Button(duo_grid, width=14, command=lambda s=slot: start_capture(s)), col)
             label_bind(slot)
-        put(ttk.Label(duo_grid, text="vs", style="Muted.TLabel"), 1)
-        put(ttk.Combobox(duo_grid, textvariable=rec["mode"], values=list(PAIR_MODES.values()),
-                         state="readonly", width=28), 3)
-        for col, side in ((4, "a"), (5, "b")):
-            rec["entries"].append(put(ttk.Entry(duo_grid, textvariable=rec["key_" + side], width=7, justify="center"), col))
-        key_entries.extend(rec["entries"])
-        put(ttk.Button(duo_grid, text="Remove", command=lambda: remove_pair(rec)), 6)
+            rec["key_" + side], entry = key_field(duo_grid, p["key_" + side])
+            rec["entries"].append(put(entry, col + 1))
+        rules = put(ttk.Combobox(duo_grid, textvariable=rec["mode"], values=list(PAIR_MODES.values()),
+                                 state="readonly", width=27), 4)
+        rules.bind("<<ComboboxSelected>>", lambda e: apply())
+        put(ttk.Button(duo_grid, text="Remove", command=lambda: remove_pair(rec)), 5)
+        key_widgets.extend(rec["entries"])
         pair_rows.append(rec)
         refresh_pairs()
+        if new:
+            apply()
 
     def remove_pair(rec):
         stop_capture()
         for side in "ab":
             del bind[rec["id"], side], bind_btns[rec["id"], side]
         for e in rec["entries"]:
-            key_entries.remove(e)
+            key_widgets.remove(e)
         for wdg in rec["widgets"]:
             wdg.destroy()
         pair_rows.remove(rec)
         refresh_pairs()
+        apply()
 
     add_btn = ttk.Button(duo_card, text="+ Add pair", command=add_pair)
     add_btn.grid(row=2, column=0, sticky="w", pady=(GAP // 2, 0))
     for p in cfg["pairs"]:
         add_pair(p)
-    refresh_pairs()
 
-    # footer: result of the last save sits right next to the button that caused it
-    foot = ttk.Frame(frm)
-    foot.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(GAP * 1.5, 0))
-    foot.columnconfigure(0, weight=1)
-    note = ttk.Label(foot, text="", wraplength=520)
-    note.grid(row=0, column=0, sticky="w")
-    status = ttk.Label(frm, text="", style="Muted.TLabel", wraplength=700)
-    status.grid(row=6, column=0, columnspan=2, sticky="w", pady=(GAP, 0))
+    # --- Options tab: everything most people never need ---
+
+    dev = card(options, 0, "Controller and output")
+    ANY, EVERY = "(first one found)", "(all controllers)"
+    here = cfg["controller"]
+    ctl_var, ctl_box, _ = combo(dev, 0, "Controller", {"": ANY, ALL: EVERY, **({here: here} if here not in ("", ALL) else {})}, here)
+    ctl_box.configure(postcommand=lambda: ctl_box.configure(values=[ANY, EVERY] + sorted(set(eng.names))))
+    out_var, _, _ = combo(dev, 1, "Send to the game as", OUTPUTS, cfg["output"])
+    tgt_var, tgt_box, tgt_name = combo(dev, 2, "Directions move the", TARGETS, cfg["pad_target"])
+    hide_var = tk.BooleanVar(value=cfg["hide"])
+    hide_box = check(dev, 3, "Hide the real controller from games", hide_var)
+    look = card(options, 1, "Appearance")
+    theme_var, theme_box, _ = combo(look, 0, "Theme", {t: t for t in THEMES}, cfg["theme"])
+    theme_box.configure(height=12)
+
+    # --- footer: messages, then the engine's status ---
+
+    note = ttk.Label(frm, text="", wraplength=480)
+    note.grid(row=2, column=0, sticky="w", pady=(GAP, 0))
+    status = ttk.Label(frm, text="", style="Muted.TLabel", wraplength=480)
+    status.grid(row=3, column=0, sticky="w")
 
     def say(text, ok=True):
         note.configure(text=text, foreground=GOOD if ok else BAD)
+        if not ok and root.state() == "withdrawn":  # nobody can see the window, so use a notification
+            try:
+                icon.notify(text[:200], "SOCD Cleaner")
+            except Exception:
+                pass  # tray icon not ready yet
 
-    def commit(new):
-        """Validate, apply to the engine, write to disk. Returns False (with a note) if invalid."""
+    def sync():
+        """Show only the options that matter for the current settings."""
+        pad = eng.cfg["output"] == "pad"
+        for widget in (tgt_box, tgt_name, hide_box):
+            widget.grid() if pad else widget.grid_remove()
+        for widget in key_widgets:
+            widget.grid_remove() if pad else widget.grid()
+        mode_var.set(MODES[eng.cfg["mode"]])
+        on_var.set(eng.cfg["enabled"])
+        rule_help.configure(text=MODE_HELP[eng.cfg["mode"]])
+        refresh_drivers()
+
+    def commit(new, done):
+        """Validate, hand to the engine, write to disk."""
+        old = eng.cfg
+        if new == old:
+            return
         try:
             check_cfg(new)
         except ValueError as e:
-            say(f"Not saved: {e}.", ok=False)
-            return False
-        try:
-            save_cfg(new)
-            say("Saved and applied.")
-        except OSError as e:
-            say(f"Applied, but could not write {CFG_PATH.name}: {e}.", ok=False)
-        old, eng.cfg = eng.cfg, new
+            say(f"Not changed: {e}.", ok=False)
+            return
+        eng.cfg = new
         # Only these need the controller / virtual pad reopened; everything else applies live,
-        # so toggling mid-game doesn't unplug the virtual pad.
+        # so a change mid-game doesn't unplug the virtual pad.
         if any(old[k] != new[k] for k in ("controller", "output", "hide")):
             eng.reload = True
-        mode_var.set(MODES[new["mode"]])
-        on_var.set(new["enabled"])
+        try:
+            save_cfg(new)
+            say(done)
+        except OSError as e:
+            say(f"Changed, but could not write {CFG_PATH.name}: {e}.", ok=False)
+        sync()
         icon.update_menu()
-        return True
 
-    def save():
-        stop_capture()
-        was = eng.cfg["theme"]
-        ok = commit({"theme": theme_var.get(), "controller": {ANY: "", EVERY: ALL}.get(ctl_var.get(), ctl_var.get()),
-                "mode": key_of(MODES, mode_var.get()), "output": key_of(OUTPUTS, out_var.get()),
-                "pad_target": key_of(TARGETS, tgt_var.get()), "enabled": on_var.get(), "hide": hide_var.get(),
-                "bind": {d: bind[d] for d in DIRS}, "keys": {d: key_vars[d].get().strip().lower() for d in DIRS},
-                "pairs": [{"a": bind[r["id"], "a"], "b": bind[r["id"], "b"], "mode": key_of(PAIR_MODES, r["mode"].get()),
-                           "key_a": r["key_a"].get().strip().lower(), "key_b": r["key_b"].get().strip().lower()}
-                          for r in pair_rows]})
-        if not ok:
-            theme_var.set(was)
-        elif eng.cfg["theme"] != was:  # close this window; main() reopens it in the new colours, same place
+    def apply():
+        """Use what the window shows. Every control calls this, so there is nothing to save."""
+        was, problems = eng.cfg, []
+        typed = {d: key_vars[d].get().strip().lower() for d in DIRS}
+        used = {scancode(was["keys"][d]) for d in DIRS if typed[d] == was["keys"][d]}  # untouched keys go first
+
+        def key(text, fallback):
+            if text == fallback:
+                return text
+            try:
+                code = scancode(text)
+                if code in used:
+                    raise ValueError(f"The key {text!r} is used twice")
+            except ValueError as e:
+                problems.append(str(e) if text else "A direction needs a key")
+                return fallback  # a half-typed key changes nothing
+            used.add(code)
+            return text
+
+        keyboard = key_of(OUTPUTS, out_var.get()) == "keyboard"
+        new = {"theme": theme_var.get(), "controller": {ANY: "", EVERY: ALL}.get(ctl_var.get(), ctl_var.get()),
+               "mode": key_of(MODES, mode_var.get()), "output": key_of(OUTPUTS, out_var.get()),
+               "pad_target": key_of(TARGETS, tgt_var.get()), "enabled": on_var.get(),
+               "corner": key_of(CORNERS, corner_var.get()), "hide": hide_var.get(),
+               "bind": {d: bind[d] for d in DIRS},
+               "keys": {d: key(typed[d], was["keys"][d]) for d in DIRS} if keyboard else was["keys"],
+               "pairs": [{"a": bind[r["id"], "a"], "b": bind[r["id"], "b"], "mode": key_of(PAIR_MODES, r["mode"].get()),
+                          "key_a": key(r["key_a"].get().strip().lower(), ""),
+                          "key_b": key(r["key_b"].get().strip().lower(), "")} for r in pair_rows]}
+        commit(new, "Saved.")
+        if problems and keyboard:
+            say(f"Key not changed: {problems[0]}.", ok=False)
+        if eng.cfg["theme"] != was["theme"]:  # close this window; main() reopens it in the new colours, same place
             apply_theme(eng.cfg["theme"])
             icon.icon = tray_image()
             rebuild_at[0] = f"+{root.winfo_x()}+{root.winfo_y()}"
-            root.after_cancel(poll_id[0])
+            closed[0] = True
+            for job in (poll_id[0], typing[0]):
+                if job:
+                    root.after_cancel(job)
             root.destroy()
 
-    refresh_drivers()
-    ttk.Button(foot, text="Save and apply", style="Accent.TButton", command=save).grid(row=0, column=1, sticky="e")
-    root.bind("<Return>", lambda e: save())
+    typing = [None]
+
+    def apply_soon():  # a moment after the last letter, so "space" isn't tried as "s"
+        if typing[0]:
+            root.after_cancel(typing[0])
+        typing[0] = root.after(600, apply)
+
+    def close():
+        stop_capture()
+        root.withdraw()
+
+    root.protocol("WM_DELETE_WINDOW", close)
+    shown_status, poll_id, closed = [None], [None], [False]
+    sync()
+    if load_note:
+        say(load_note, ok=False)
 
     try:  # dark title bar to match (Windows 10 2004+ / 11)
         root.update_idletasks()
@@ -1560,51 +1554,57 @@ def settings_window(eng, icon, ui_q, show, pos):
                                                    ctypes.byref(ctypes.c_int(int(DARK))), 4)
     except (OSError, AttributeError):
         pass
-
     root.iconphoto(True, tk.PhotoImage(data=_png(tray_image())))
-    shown_status, poll_id = [None], [None]
 
-    def poll():
-        while not ui_q.empty():
-            what, arg = ui_q.get()
-            if what == "quit":
-                root.destroy()
-                return
-            if what == "show":
-                root.deiconify()
-                root.lift()
-                root.focus_force()
-            elif what == "mode":
-                commit({**eng.cfg, "mode": arg})
-            elif what == "toggle":
-                commit({**eng.cfg, "enabled": not eng.cfg["enabled"]})
-            elif what == "drivers":
-                refresh_drivers(note=True)
-            elif what == "autostart":
-                try:
-                    autostart(not autostart())
-                except OSError as e:
-                    say(f"Could not change startup entry: {e}.", ok=False)
-                icon.update_menu()
+    def tray_action(what, arg):
+        if what == "quit":
+            closed[0] = True
+            root.destroy()
+        elif what == "show":
+            root.deiconify()
+            root.lift()
+            root.focus_force()
+        elif what == "mode":
+            commit({**eng.cfg, "mode": arg}, f"Rule: {MODES[arg]}.")
+        elif what == "toggle":
+            on = not eng.cfg["enabled"]
+            commit({**eng.cfg, "enabled": on}, f"Cleaning turned {'on' if on else 'off'}.")
+        elif what == "drivers":
+            missing = refresh_drivers()
+            say("Still missing: " + ", ".join(missing) + "." if missing else
+                "Drivers installed. Restart Windows if hiding does not work yet.", ok=not missing)
+            eng.reload = True
+        elif what == "autostart":
+            try:
+                autostart(not autostart())
+            except OSError as e:
+                say(f"Could not change startup entry: {e}.", ok=False)
+            icon.update_menu()
+
+    def tick():
+        while not closed[0] and not ui_q.empty():
+            tray_action(*ui_q.get())
+        if closed[0]:
+            return
         d = capturing[0]
         if d and eng.pressed is not None:
-            # binding a button something else already uses swaps the two, instead of failing on save
+            # binding a button something else already uses swaps the two
             other = next((o for o in bind if o != d and bind[o] == eng.pressed), None)
             if other:
                 bind[other] = bind[d]
                 label_bind(other)
             bind[d] = eng.pressed
-            label_bind(d)
             capturing[0] = None
+            label_bind(d)
+            apply()
         if eng.kind != kind[0]:  # a different controller family connected: relabel with its icons
             kind[0] = eng.kind
             for o in bind:
                 if o != capturing[0]:
                     label_bind(o)
-
-        raw, x, y = eng.view
-        # Feed all device views into the live display panels
-        _sync_live_tabs(dict(eng.device_views))
+        # with the keyboard in our own window, cleaned keys would be typed into it
+        eng.muted = (eng.cfg["output"] == "keyboard" and root.state() == "normal"
+                     and bool(str(root.tk.call("focus"))))
 
         s = eng.status
         word, colour = (("CLEANING OFF", AMBER) if s.startswith("Running") and not eng.cfg["enabled"]
@@ -1613,12 +1613,11 @@ def settings_window(eng, icon, ui_q, show, pos):
                         else ("PROBLEM", BAD))
         state.configure(text=word)  # the dot carries the colour; the word stays full-contrast
         dot.itemconfigure(dot_item, fill=colour)
-        # Show layout family from first connected device if available
-        layout_note = ""
-        if s.startswith("Running") and eng.device_views:
-            first_kind = next(iter(eng.device_views.values()))[5]
-            layout_note = f"  \u00b7  {LAYOUTS[first_kind][0]} layout"
-        status.configure(text=s + layout_note)
+        status.configure(text=s + ("\nKeys are paused while this window is in front." if eng.muted else ""))
+        if eng.problem:
+            retry_btn.grid(row=3, column=0, sticky="ew", pady=(GAP, 0))
+        else:
+            retry_btn.grid_remove()
         if s != shown_status[0]:  # tooltip + toast on connect / disconnect / errors
             first, shown_status[0] = shown_status[0] is None, s
             try:
@@ -1627,7 +1626,16 @@ def settings_window(eng, icon, ui_q, show, pos):
                     icon.notify(s[:200], "SOCD Cleaner")
             except Exception:
                 pass  # tray icon not ready yet; next status change will retry
-        poll_id[0] = root.after(50, poll)
+        show_live(eng.device_views)
+
+    def poll():
+        try:
+            tick()
+        except Exception:  # one bad refresh must not stop the next ones: the tray's Quit depends on them
+            import traceback
+            traceback.print_exc()
+        if not closed[0]:
+            poll_id[0] = root.after(50, poll)
 
     if not show:
         root.withdraw()
