@@ -292,6 +292,10 @@ def device_instances(vid, pid, ours=()):
     return [i for i in buf[:n.value].split("\0") if i and is_device(i, vid, pid) and virtual_root(i) not in ours]
 
 
+def device_present(instance_id):
+    return not ctypes.windll.cfgmgr32.CM_Locate_DevNodeW(ctypes.byref(w.DWORD()), instance_id, 0)
+
+
 def virtual_root(instance_id):
     """Upper-case id of the virtual controller this device node is, or belongs to; "" for real hardware.
     Virtual ones hang off a software bus such as ViGEm, which is itself root-enumerated."""
@@ -536,6 +540,11 @@ class Engine(threading.Thread):
         self.problem = False     # a driver was missing or busy: Save tries again
         self.installing = False  # driver installers are running (survives a rebuild of the window)
 
+    def stop(self):
+        """Release keys, unplug the virtual pads and give the real controller back."""
+        self.running = False
+        self.join(4)
+
     def run(self):
         try:
             os.environ["SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS"] = "1"  # we never have focus
@@ -558,15 +567,24 @@ class Engine(threading.Thread):
                 pass  # HidHide not installed; reported when a controller connects
         slots = {}     # SDL instance id -> Slot, one per physical controller being cleaned
         virtual = set()  # instance ids of our own virtual pads: never read those back
-        pending = []   # expiry times of virtual pads created but not yet seen in a scan
+        pending = []   # (expiry time, its Slot) of virtual pads created but not yet seen in a scan
         known = set()  # instance ids in the previous scan: whatever was there before a virtual pad can't be it
         keys = {}      # key name currently held down -> its scancode
         next_scan = 0
         trouble = ""   # why a wanted controller could not be opened
+        next_check = 0
+        blind_since = None  # since when Windows has another program's virtual pad that we are not shown
 
         def release():
             for name in list(keys):
                 send_key(keys.pop(name), False)
+
+        def lose(jid):
+            """A controller went away: unplug its virtual pad and forget everything about it."""
+            gone = slots.pop(jid)
+            hider.show(gone.borrowed)
+            gone.close()
+            pending[:] = [p for p in pending if p[1] is not gone]  # or the next pad to appear is taken for it
 
         def open_slot(i, name, guid, cfg, alone):
             slot = Slot(controller.Controller(i), name)
@@ -575,7 +593,7 @@ class Engine(threading.Thread):
             try:
                 import vgamepad
                 slot.pad = vgamepad.VX360Gamepad()
-                pending.append(time.monotonic() + 10)
+                pending.append((time.monotonic() + 10, slot))
             except Exception as e:  # driver missing: keep reading so binding still works
                 slot.error = f"No virtual pad (is ViGEmBus installed?): {e}"
                 slot.retry = True
@@ -638,6 +656,17 @@ class Engine(threading.Thread):
                         next_scan = 0
                         continue
 
+                    if time.monotonic() >= next_check:
+                        # If another program's pad goes away, un-hide its id at once. That program may come back in
+                        # a moment with the same id, and a pad that arrives hidden is never shown to us by Windows.
+                        next_check = time.monotonic() + 0.02
+                        for jid in [j for j, x in slots.items() if not all(map(device_present, x.borrowed))]:
+                            lose(jid)
+                            virtual.add(jid)  # never reopen this one, however long SDL still lists it
+                            next_scan = 0
+                            self.status = "Controller disconnected - waiting for it to come back"
+                            self.device_views = {}
+
                     if time.monotonic() >= next_scan:
                         next_scan = time.monotonic() + (1 if slots else 0.3)
                         present = {}
@@ -650,16 +679,14 @@ class Engine(threading.Thread):
                                 pass  # one broken device must not stop the others; tried again next scan
                         changed = False
                         for jid in [j for j, x in slots.items() if j not in present or not x.ctl.attached()]:
-                            gone = slots.pop(jid)
-                            gone.close()
-                            hider.show(gone.borrowed)
+                            lose(jid)
                             changed = True
                             if not slots:
                                 self.status = f"Controller disconnected - waiting for {cfg['controller'].strip('*') or 'a controller'}"
                                 self.device_views = {}
                         virtual &= set(present)
                         now = time.monotonic()
-                        pending[:] = [t for t in pending if t > now]
+                        pending[:] = [p for p in pending if p[0] > now]
                         want = cfg["controller"]
                         for jid, (i, name, guid) in present.items():
                             if (pending and jid not in known and jid not in slots and jid not in virtual
@@ -667,7 +694,7 @@ class Engine(threading.Thread):
                                 # shortcut: a real Xbox 360 pad plugged in during the seconds our own virtual pad
                                 # appears is taken for it and ignored; replug it, or track device paths if that bites
                                 virtual.add(jid)
-                                pending.pop()
+                                pending.pop(0)
                         known = set(present)
                         trouble = ""
                         for jid, (i, name, guid) in present.items():
@@ -681,6 +708,12 @@ class Engine(threading.Thread):
                                 changed = True
                             except Exception as e:
                                 trouble = f"Error: could not open {name}: {e}"
+                        blind = (not slots and not any(guid_vid_pid(g) == (0x045E, 0x028E) for _, _, g in present.values())
+                                 and any(map(virtual_root, device_instances(0x045E, 0x028E))))
+                        blind_since = (blind_since or now) if blind else None
+                        if blind and now - blind_since > 2 and not trouble:
+                            trouble = ("Windows is not passing on the other program's virtual controller - "
+                                       "restart that program (for example HIDToXInput)")
                         self.names = sorted(x[1] for j, x in present.items() if j not in virtual)
                         if slots and changed:
                             describe()
@@ -1067,8 +1100,7 @@ def main():
             show = True
     finally:  # even if the window failed: release keys, unplug the virtual pad, un-hide the controller
         icon.stop()
-        eng.running = False
-        eng.join(4)
+        eng.stop()
 
 
 def tray_image(n=64):
@@ -1542,7 +1574,12 @@ def settings_window(eng, icon, ui_q, show, pos):
         stop_capture()
         root.withdraw()
 
+    def session_ends():  # Windows is shutting down and will end us right after this returns
+        eng.stop()
+        tray_action("quit", None)
+
     root.protocol("WM_DELETE_WINDOW", close)
+    root.protocol("WM_SAVE_YOURSELF", session_ends)
     shown_status, poll_id, closed = [None], [None], [False]
     sync()
     if load_note:

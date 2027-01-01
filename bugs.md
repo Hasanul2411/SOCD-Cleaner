@@ -47,6 +47,7 @@ The window was also simplified: changes apply at once, so there are no unsaved e
 - [x] **M14** Greyed-out key fields can block saving.
 - [x] **M15** A damaged settings file is discarded without a warning or a backup.
 - [x] **M16** The virtual pad of another program (HIDToXInput, DS4Windows) was never hidden, so the game got both the raw and the cleaned input.
+- [x] **M17** When HIDToXInput restarted, its new pad arrived while its old entry was still hidden, and Windows then never showed it to SOCD Cleaner.
 
 ## Low
 
@@ -66,7 +67,7 @@ The window was also simplified: changes apply at once, so there are no unsaved e
 
 - [ ] **O1** `release/socd.exe` is older than the source. Rebuild it after the fixes.
 - [x] **O2** `docs/screenshot.png` showed the old window.
-- [ ] **O3** Windows shutting down with the program in the tray may leave the controller hidden until SOCD Cleaner is next started. Needs a real restart to check.
+- [ ] **O3** Windows shutting down used to leave the controller hidden. The program now puts it back when Windows announces the shutdown; still to be confirmed with a real restart.
 - [ ] **O4** Xbox One / Series pads over USB may report a different id, so hiding could miss them. Needs a real pad.
 - [ ] **O5** Library versions in `requirements.txt` are not fixed, so a future build may differ.
 - [ ] **O6** Decision: when directions are bound to other buttons, the physical d-pad still passes straight through, so opposite directions can still reach the game that way. Documented today; should it be blocked?

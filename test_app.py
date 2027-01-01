@@ -3,6 +3,7 @@
 Runs the real engine and the real settings window against a pretend controller, virtual pad driver,
 keyboard and HidHide, so it never touches real hardware, real key presses or HidHide's settings."""
 import json
+import os
 import queue
 import sys
 import tempfile
@@ -27,6 +28,7 @@ class Dev:
         self.id, self.name, self.guid, self.bad = World.next_id, name, guid, bad
         self.down, self.axes = set(), [0] * 6
         self.serial = 0  # ViGEm serial number, for virtual pads
+        self.blind = False  # Windows knows the device but doesn't pass it on to programs
 
 
 def virtual_dev(name):
@@ -34,6 +36,7 @@ def virtual_dev(name):
     dev = Dev(name, X360)
     used = {d.serial for d in World.devs}
     dev.serial = next(n for n in range(1, 99) if n not in used)
+    dev.blind = f"{ROOT_360}{dev.serial:02d}" in World.hidden  # real Windows: hidden on arrival = never listed
     World.devs.append(dev)
     return dev
 
@@ -51,7 +54,7 @@ class World:
 
 class FakeController:
     def __init__(self, i):
-        self.dev = World.devs[i]
+        self.dev = visible()[i]
         if self.dev.bad:
             raise RuntimeError("Could not open controller")
 
@@ -86,15 +89,19 @@ class FakePad:
         World.devs.remove(self.dev)
 
 
+def visible():
+    return [d for d in World.devs if not d.blind]
+
+
 def fake_modules():
     joystick = types.SimpleNamespace(
-        get_count=lambda: len(World.devs),
-        Joystick=lambda i: types.SimpleNamespace(get_instance_id=lambda d=World.devs[i]: d.id,
-                                                 get_guid=lambda d=World.devs[i]: d.guid))
+        get_count=lambda: len(visible()),
+        Joystick=lambda i: types.SimpleNamespace(get_instance_id=lambda d=visible()[i]: d.id,
+                                                 get_guid=lambda d=visible()[i]: d.guid))
     controller = types.ModuleType("controller")
     controller.init = lambda: None
     controller.is_controller = lambda i: True
-    controller.name_forindex = lambda i: World.devs[i].name
+    controller.name_forindex = lambda i: visible()[i].name
     controller.Controller = FakeController
     pygame, sdl2, vg = types.ModuleType("pygame"), types.ModuleType("pygame._sdl2"), types.ModuleType("vgamepad")
     pygame.init = lambda: None
@@ -140,6 +147,7 @@ def fake_instances(vid, pid, ours=()):
 
 
 socd.device_instances = fake_instances
+socd.device_present = lambda i: i in fake_instances(0x045E, 0x028E)
 socd.virtual_root = lambda i: i if i.startswith(ROOT_360) else ""
 socd.send_key = lambda key, down: World.sent.append((key, down))
 
@@ -287,6 +295,25 @@ def test_another_programs_virtual_pad():
         until(lambda: len(e.device_views) == 2, "both cleaned")
         assert ROOT_360 + "02" in World.hidden and len(World.hidden) == 2, World.hidden
     assert World.hidden == []
+
+
+def test_other_program_restarts_quickly():
+    with Running([]) as e:
+        source = virtual_dev("HIDToXInput pad")
+        until(lambda: World.hidden, "hidden")
+        for _ in range(3):
+            World.devs.remove(source)
+            time.sleep(0.15)
+            source = virtual_dev("HIDToXInput pad")
+            assert not source.blind, "its old entry was still hidden when the new pad arrived"
+            until(lambda: World.hidden == [ROOT_360 + "01"] and virtual_pads() == 1, "picked up again")
+            source.down = {13}
+            until(lambda: e.device_views and next(iter(e.device_views.values()))[3][13], "and read")
+    World.hidden = [ROOT_360 + "01"]  # left behind, and the other program started before us
+    with Running([]) as e:
+        assert virtual_dev("HIDToXInput pad").blind
+        until(lambda: "restart that program" in e.status, "says what to do: " + e.status)
+    World.hidden = []
 
 
 def test_bad_controller_does_not_stop_the_good_one():
@@ -454,7 +481,8 @@ def walk(widget):
 def window(script, installing=False, **cfg):
     """Open the real window off-screen and run script(w) in place of the user."""
     e = types.SimpleNamespace(cfg=config(**cfg), names=[], pressed=None, kind="xbox", status="Running on Pad", reload=False,
-                              device_views={}, muted=False, problem=False, installing=installing)
+                              device_views={}, muted=False, problem=False, installing=installing, stopped=[])
+    e.stop = lambda: e.stopped.append(1)
     w = types.SimpleNamespace(e=e, q=queue.SimpleQueue(), icon=Icon())
 
     def spin(seconds=0.2):
@@ -624,6 +652,16 @@ def test_capture_and_focus():
     window(script, output="keyboard")
 
 
+def test_windows_shutdown():
+    def script(w):
+        w.root.withdraw()
+        w.root.tk.call(*w.root.tk.splitlist(w.root.protocol("WM_SAVE_YOURSELF")))
+        assert w.e.stopped, "the controller must be given back before Windows ends the program"
+        w.spin()
+        assert not w.alive
+    window(script)
+
+
 def test_key_fields():
     def script(w):
         entry = w.find("TEntry")[0]
@@ -686,8 +724,12 @@ if __name__ == "__main__":
         try:
             test()
             print("ok  ", name)
-        except Exception:
+        except Exception as e:
             failed += 1
             print("FAIL", name)
+            if "GITHUB_ACTIONS" in os.environ:  # shown on the run's page
+                where = traceback.extract_tb(e.__traceback__)
+                lines = " < ".join(f"{Path(f.filename).name}:{f.lineno}" for f in reversed(where))
+                print(f"::error title={name}::{type(e).__name__}: {e} at {lines}".replace("\n", " "))
             traceback.print_exc()
     sys.exit(f"{failed} failed" if failed else 0)
