@@ -149,6 +149,7 @@ def fake_instances(vid, pid, ours=()):
 socd.device_instances = fake_instances
 socd.device_present = lambda i: i in fake_instances(0x045E, 0x028E)
 socd.virtual_root = lambda i: i if i.startswith(ROOT_360) else ""
+socd.missing_drivers = lambda: []  # GitHub's machines have no drivers; the result must not depend on that
 socd.send_key = lambda key, down: World.sent.append((key, down))
 
 
